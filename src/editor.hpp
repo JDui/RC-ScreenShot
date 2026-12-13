@@ -37,6 +37,7 @@ struct PenCommand {
   // Per-point width multipliers generated from pointer velocity. Keeping these relative to the
   // base style means an existing stroke can still be resized as a whole after it is drawn.
   std::vector<float> widthScales;
+  float stabilization = 0.35f;
 };
 
 struct ShapeCommand {
@@ -44,6 +45,10 @@ struct ShapeCommand {
   PointF start{};
   PointF end{};
   ShapeSetting style{};
+  ArrowOptions arrow{};
+  // Signed control-point offsets, sampled once and retained across edits and undo.
+  float bendA = 1.0f;
+  float bendB = -1.0f;
 };
 
 struct MosaicCommand {

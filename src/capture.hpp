@@ -40,7 +40,7 @@ class DesktopCapture {
                     std::vector<DesktopSnapshot>& snapshots, std::wstring& error);
 
  private:
-  bool CaptureDxgi(DesktopSnapshot& snapshot, std::wstring& error);
+  bool CaptureOnce(DesktopSnapshot& snapshot, std::wstring& error, bool fastSdr);
   bool CaptureGdi(DesktopSnapshot& snapshot, std::wstring& error);
 };
 

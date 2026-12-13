@@ -29,15 +29,26 @@ struct ShapeSetting {
   StrokeSetting stroke{};
   ColorSetting fill{0x00000000};
   float fillOpacity = 0.0f;
+  float cornerRadius = 0.0f;
 };
+
+enum class ArrowKind { Filled, Open, Dashed, Curve, DashedCurve };
+
+struct ArrowOptions {
+  ArrowKind kind = ArrowKind::Filled;
+  float curvature = 0.45f;
+  bool Curved() const { return kind == ArrowKind::Curve || kind == ArrowKind::DashedCurve; }
+};
+
+const wchar_t* AppTypeface();
 
 struct TextSetting {
   ColorSetting color{0xFFFFFFFF};
   float size = 28.0f;
   float opacity = 1.0f;
   bool vertical = false;
-  bool shadow = false;
-  std::wstring fontFamily = L"Microsoft YaHei UI";
+  bool outline = true;
+  float outlineWidth = 2.0f;
 };
 
 enum class DefaultAction { Copy, Save };
@@ -63,10 +74,12 @@ struct AppConfig {
   bool autoSaveOnCopy = false;
 
   StrokeSetting pen{};
+  float penStabilization = 0.35f;
   ShapeSetting rectangle{};
   ShapeSetting ellipse{};
   StrokeSetting line{};
   StrokeSetting arrow{};
+  ArrowOptions arrowOptions{};
   TextSetting text{};
   StrokeSetting frame{};
   bool frameEnabled = false;

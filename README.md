@@ -2,7 +2,7 @@
   <img src="assets/rc-screenshot-logo.svg" width="98" height="98" alt="RC-ScreenShot">
   <h1>RC-ScreenShot</h1>
   <p>Windows 原生截图工具，支持单元选取、连续标注、连拍、滚动拼接和 Ultra HDR。</p>
-  <p><a href="https://github.com/JDui/RC-ScreenShot/releases/latest/download/RC-ScreenShot.exe"><strong>下载 Windows x64 便携版</strong></a> · <a href="https://github.com/JDui/RC-ScreenShot/releases/tag/v0.7.8">v0.7.8 更新记录</a></p>
+  <p><a href="https://github.com/JDui/RC-ScreenShot/releases/latest/download/RC-ScreenShot.exe"><strong>下载 Windows x64 便携版</strong></a> · <a href="https://github.com/JDui/RC-ScreenShot/releases/tag/v0.7.9">v0.7.9 更新记录</a></p>
 </div>
 
 ![在截图中用椭圆、箭头和文字标出热气球](assets/feature-editor.png)
@@ -51,19 +51,29 @@
 
 ![收起参数的选择工具栏](assets/feature-select-toolbar.png)
 
-**图形 · `R` 矩形 / `E` 椭圆 / `L` 直线 / `A` 箭头**　空心色样控制描边，实心色样控制填充。按住 `Shift` 可绘制正方形、正圆，或让直线和箭头按 15° 吸附。选中线条后可分别拖动两个端点。
+**滑条**　拖动滑块可快速调整，指向滑条滚动鼠标滚轮可逐格微调。数值每格变化 1 像素，百分比每格变化 1 个百分点。滑条端点用图形表示效果，右侧显示当前数值。
 
-![矩形工具的描边颜色、填充颜色和两行不透明度滑条](assets/feature-annotation-toolbar.png)
+**图形 · `R` 矩形 / `E` 椭圆 / `L` 直线**　空心色样控制描边，实心色样控制填充。点带斜杠的圆圈可关闭或恢复填充。矩形左下方的滑条调整圆角半径，最大圆角自动限制为短边的一半。按住 `Shift` 可绘制正方形、正圆，或让直线和箭头按 15° 吸附。
 
-**文字 · `T`**　大小 A 之间的滑条调整字号。单击输入，`Enter` 换行，`Ctrl+Enter` 确认，`Esc` 取消。双击已提交的文字可以继续编辑，支持横排、竖排和文字阴影。
+![矩形工具的线宽、圆角半径、描边色、填充色和不透明度](assets/feature-annotation-toolbar.png)
 
-![文字工具的字号、色板、横竖排与阴影控件](assets/feature-text-toolbar.png)
+**箭头 · `A`**　第一行依次调整线宽、曲率和不透明度。第二行的胶囊按钮从左到右分别为实心直箭头、开口直箭头、虚线空心箭头、开口曲线箭头和虚线曲线箭头。每支曲线箭头在起笔时随机生成贝塞尔曲线。选中后可以调整曲率、样式或拖动两个端点，曲线的弯曲方向保持不变。
 
-**画笔与马赛克 · `P` 画笔 / `M` 马赛克笔 / `Shift+M` 框选马赛克**　可切换像素化与模糊。画笔调节笔径，框选调节边缘羽化，两者都可调整处理强度。
+![五种箭头及曲率滑条](assets/feature-arrow-toolbar.png)
 
-![马赛克画笔的笔径、强度与处理方式](assets/feature-mosaic-toolbar.png)
+**文字 · `T`**　第一行依次调整字号、描边宽度和不透明度。第二行切换横竖排、描边和文字颜色。字号范围为 8–256 像素，前 65% 的滑轨用于 8–48 像素。标注优先使用 MiSans，未安装时使用微软雅黑 UI。描边根据文字颜色自动选择深色或白色。
 
-字号（8–256 像素）、线宽（1–128 像素）、马赛克笔径（4–256 像素）和处理强度采用对数刻度，小数值有更长的调节行程。右键可打开工具与参数菜单。
+![文字工具的三条等长滑轨和下方的方向、描边开关及色板](assets/feature-text-toolbar.png)
+
+单击输入，`Enter` 换行，`Ctrl+Enter` 确认，`Esc` 取消。双击已提交的文字可以继续编辑。
+
+**画笔 · `P`**　第一行依次调整线宽、防抖和不透明度。防抖滑条可在 0–100% 之间调整，下方的笔迹随之变化。单击已有笔画可重新调节，降到 0% 可恢复原始轨迹。
+
+![画笔的线宽、不透明度与防抖预览](assets/feature-pen-toolbar.png)
+
+**马赛克 · `M` 画笔 / `Shift+M` 框选**　左侧调整笔径或矩形边缘羽化，中间切换像素化与模糊，右侧调整强度。
+
+![马赛克画笔的笔径、处理方式与强度](assets/feature-mosaic-toolbar.png)
 
 ## 连拍与长截图
 
@@ -100,7 +110,7 @@
 
 - 不捕获安全桌面，也不绕过 DRM 或受保护内容。
 - 窗口模式裁剪冻结桌面画面；窗口被遮挡的部分不会被重新抓取。
-- HDR 显示器上若 DXGI 捕获不可用，应用会拒绝错误的 GDI 降级；SDR 显示器可使用 GDI 兜底。
+- 普通 SDR 单次截图优先一次读取整个桌面。画面为空或显示器布局变化时，自动改用 DXGI。HDR 和混合屏幕保留 DXGI 捕获，避免丢失亮度信息。
 - 当前版本不包含 OCR、云上传、截图历史和 ARM64。
 - 长截图依赖窗口响应滚轮事件：不响应 `WM_MOUSEWHEEL` 的应用（部分游戏和自绘画布）无法自动滚动拼接。
 

@@ -76,6 +76,7 @@ class Application {
   HFONT settingsSmallFont_ = nullptr;
   HFONT settingsHintFont_ = nullptr;
   bool settingsSliderDragging_ = false;
+  int qualityWheelDelta_ = 0;
   HWND hoverButton_ = nullptr;
   HotkeyCaptureState hotkeyPrimaryState_{};
   HotkeyCaptureState hotkeySecondaryState_{};

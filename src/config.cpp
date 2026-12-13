@@ -6,6 +6,25 @@
 #include <sstream>
 
 namespace rc {
+
+const wchar_t* AppTypeface() {
+  static const auto family = [] {
+    LOGFONTW query{};
+    query.lfCharSet = DEFAULT_CHARSET;
+    wcscpy_s(query.lfFaceName, L"MiSans");
+    HDC dc = GetDC(nullptr);
+    if (!dc) return L"Microsoft YaHei UI";
+    bool available = false;
+    EnumFontFamiliesExW(dc, &query, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM flag) -> int {
+      *reinterpret_cast<bool*>(flag) = true;
+      return 0;
+    }, reinterpret_cast<LPARAM>(&available), 0);
+    ReleaseDC(nullptr, dc);
+    return available ? L"MiSans" : L"Microsoft YaHei UI";
+  }();
+  return family;
+}
+
 namespace {
 
 struct Json {
@@ -229,6 +248,7 @@ void LoadShape(const Json* json, ShapeSetting& shape) {
   if (!json) return;
   LoadStroke(json->Find("stroke"), shape.stroke);
   shape.fill.rgba = ReadColor(json, "fillColor", shape.fill.rgba);
+  shape.cornerRadius = ReadFloat(json, "cornerRadius", shape.cornerRadius, 0, 128);
   shape.fillOpacity = ReadFloat(json, "fillOpacity", shape.fillOpacity, 0.0f, 1.0f);
 }
 
@@ -250,6 +270,7 @@ void WriteShape(std::ostringstream& stream, const ShapeSetting& shape, int inden
   stream << "{\n" << pad << "  \"stroke\": ";
   WriteStroke(stream, shape.stroke, indent + 2);
   stream << ",\n" << pad << "  \"fillColor\": \"" << ColorText(shape.fill.rgba) << "\",\n"
+         << pad << "  \"cornerRadius\": " << shape.cornerRadius << ",\n"
          << pad << "  \"fillOpacity\": " << shape.fillOpacity << "\n" << pad << "}";
 }
 
@@ -331,13 +352,16 @@ AppConfig ConfigStore::Load(std::wstring* warning) const {
     LoadShape(editor->Find("ellipse"), config.ellipse);
     LoadStroke(editor->Find("line"), config.line);
     LoadStroke(editor->Find("arrow"), config.arrow);
+    config.penStabilization = ReadFloat(editor, "penStabilization", config.penStabilization, 0, 1);
+    config.arrowOptions.kind = static_cast<ArrowKind>(ReadInt(editor, "arrowKind", 0, 0, 4));
+    config.arrowOptions.curvature = ReadFloat(editor, "arrowCurvature", config.arrowOptions.curvature, 0, 1);
     if (const Json* text = editor->Find("text")) {
       config.text.color.rgba = ReadColor(text, "color", config.text.color.rgba);
       config.text.size = ReadFloat(text, "size", config.text.size, 8.0f, 256.0f);
       config.text.opacity = ReadFloat(text, "opacity", config.text.opacity, 0.0f, 1.0f);
       config.text.vertical = ReadBool(text, "vertical", config.text.vertical);
-      config.text.shadow = ReadBool(text, "shadow", config.text.shadow);
-      config.text.fontFamily = ReadWide(text, "fontFamily", config.text.fontFamily);
+      config.text.outline = ReadBool(text, "outline", config.text.outline);
+      config.text.outlineWidth = ReadFloat(text, "outlineWidth", config.text.outlineWidth, 1, 12);
     }
     LoadStroke(editor->Find("frame"), config.frame);
     config.frameEnabled = ReadBool(editor, "frameEnabled", config.frameEnabled);
@@ -397,6 +421,9 @@ bool ConfigStore::Save(const AppConfig& config, std::wstring* error) const {
          << "    \"autoSaveOnCopy\": " << (config.autoSaveOnCopy ? "true" : "false") << "\n  },\n"
          << "  \"editor\": {\n    \"pen\": ";
   WriteStroke(stream, config.pen, 4);
+  stream << ",\n    \"penStabilization\": " << config.penStabilization
+         << ",\n    \"arrowKind\": " << static_cast<int>(config.arrowOptions.kind)
+         << ",\n    \"arrowCurvature\": " << config.arrowOptions.curvature;
   stream << ",\n    \"rectangle\": "; WriteShape(stream, config.rectangle, 4);
   stream << ",\n    \"ellipse\": "; WriteShape(stream, config.ellipse, 4);
   stream << ",\n    \"line\": "; WriteStroke(stream, config.line, 4);
@@ -405,8 +432,8 @@ bool ConfigStore::Save(const AppConfig& config, std::wstring* error) const {
          << "\", \"size\": " << config.text.size
          << ", \"opacity\": " << config.text.opacity
          << ", \"vertical\": " << (config.text.vertical ? "true" : "false")
-         << ", \"shadow\": " << (config.text.shadow ? "true" : "false")
-         << ", \"fontFamily\": \"" << Escape(ToUtf8(config.text.fontFamily)) << "\"}";
+         << ", \"outline\": " << (config.text.outline ? "true" : "false")
+         << ", \"outlineWidth\": " << config.text.outlineWidth << "}";
   stream << ",\n    \"frame\": "; WriteStroke(stream, config.frame, 4);
   stream << ",\n    \"frameEnabled\": " << (config.frameEnabled ? "true" : "false");
   stream << ",\n    \"mosaic\": {\"style\": \""

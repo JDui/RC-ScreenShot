@@ -2,6 +2,7 @@
 
 #include "capture.hpp"
 #include "editor.hpp"
+#include "annotation.hpp"
 #include "uia_detector.hpp"
 #include "unit_detector.hpp"
 
@@ -265,7 +266,9 @@ class CaptureOverlay {
   std::optional<Tool> HitTestTool(POINT point) const;
   enum class PropertyAction {
     Size, Color, Opacity, FillColor, FillOpacity, FillToggle,
-    MosaicStyle, MosaicStrength, MosaicFeather, FrameToggle, TextOrientation, TextShadow
+    MosaicPixel, MosaicBlur, MosaicStrength, MosaicFeather, FrameToggle, TextHorizontal, TextVertical, TextOutline,
+    CornerRadius, Stabilization, Curvature, OutlineWidth,
+    ArrowFilled, ArrowOpen, ArrowDashed, ArrowCurve, ArrowDashedCurve
   };
   struct PropertyButton {
     PropertyAction action;
@@ -281,9 +284,24 @@ class CaptureOverlay {
   struct SliderRange {
     float min, max;
     bool logarithmic;
+    float knee = 0;  // optional linear fine range before the logarithmic tail
+    float kneeRatio = 0;
     float ToRatio(float value) const;
     float FromRatio(float ratio) const;
   };
+  struct PropertyRow { RECT left, middle, right; };
+  bool ThreeSliders() const;
+  PropertyRow PropertyLayout(bool extra) const;
+  RECT PaletteCell(size_t index, bool fill) const;
+  bool SliderDisabled(PropertyAction action) const;
+  float SliderValue(PropertyAction action);
+  void SetSliderValue(PropertyAction action, float value);
+  void FinishSlider();
+  bool StepSlider(POINT point, int delta);
+  static std::optional<ArrowKind> ArrowChoice(PropertyAction action);
+  ArrowOptions& ActiveArrow();
+  const ArrowOptions& ActiveArrow() const;
+  float& ActiveStabilization();
   SliderRange RangeFor(PropertyAction action) const;
   void DrawSlider(PropertyAction action, const RECT& rect);
   bool BeginSlider(POINT point);
@@ -315,7 +333,6 @@ class CaptureOverlay {
   float ActiveMosaicFeather() const;
   void SetActiveMosaicFeather(float value);
   bool HasSizeControl() const;
-  RECT SizeSliderRect() const;
   std::optional<size_t> HitTestColorPreset(POINT point) const;
   void SetActivePresetColor(size_t index);
   void ShowEditorContextMenu(POINT point);
@@ -380,6 +397,7 @@ class CaptureOverlay {
   ComPtr<ID2D1Factory> d2dFactory_;
   ComPtr<IDWriteFactory> dwriteFactory_;
   ComPtr<ID2D1HwndRenderTarget> renderTarget_;
+  AnnotationLayer annotationLayer_;
   ComPtr<ID2D1Bitmap> desktopBitmap_;
   ComPtr<ID2D1Bitmap> mosaicPreviewBitmap_;
   ComPtr<ID2D1Bitmap> toolbarBackdropBitmap_;
@@ -409,6 +427,8 @@ class CaptureOverlay {
   bool drawing_ = false;  // includes the pending click before the drag threshold
   bool dragStarted_ = false;
   RECT sliderBounds_{};
+  int sliderWheelDelta_ = 0;
+  std::optional<PropertyAction> wheelSlider_;
   std::optional<PropertyAction> propertySliderDragging_;
   bool toolbarDragging_ = false;
   bool toolbarClick_ = false;

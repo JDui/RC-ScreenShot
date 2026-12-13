@@ -79,9 +79,10 @@ std::map<std::wstring, float> QuerySdrWhiteLevels() {
   return levels;
 }
 
+bool IsHdrColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace);
+
 std::vector<OutputInfo> EnumerateOutputs() {
   std::vector<OutputInfo> outputs;
-  const auto whiteLevels = QuerySdrWhiteLevels();
   ComPtr<IDXGIFactory1> factory;
   if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return outputs;
   for (UINT ai = 0;; ++ai) {
@@ -93,15 +94,20 @@ std::vector<OutputInfo> EnumerateOutputs() {
       ComPtr<IDXGIOutput6> output6;
       DXGI_OUTPUT_DESC1 desc{};
       if (FAILED(output.As(&output6)) || FAILED(output6->GetDesc1(&desc)) || !desc.AttachedToDesktop) continue;
-      const auto white = whiteLevels.find(desc.DeviceName);
-      outputs.push_back({adapter, output, desc,
-                         white != whiteLevels.end() ? white->second : 203.0f});
+      outputs.push_back({adapter, output, desc});
+    }
+  }
+  if (std::any_of(outputs.begin(), outputs.end(), [](const OutputInfo& info) {
+        return IsHdrColorSpace(info.description.ColorSpace);
+      })) {
+    const auto levels = QuerySdrWhiteLevels();
+    for (auto& info : outputs) {
+      const auto level = levels.find(info.description.DeviceName);
+      if (level != levels.end()) info.sdrWhiteNits = level->second;
     }
   }
   return outputs;
 }
-
-bool IsHdrColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace);
 
 bool InitializeBurstSession(BurstSession& session, std::wstring& error) {
   const auto outputs = EnumerateOutputs();
@@ -239,9 +245,14 @@ void StoreSdrPixel(DesktopSnapshot& snapshot, int x, int y, uint8_t r, uint8_t g
   // return zero; treating that byte as real alpha made the frozen desktop disappear in Direct2D.
   pixel[0] = b; pixel[1] = g; pixel[2] = r; pixel[3] = 255;
   uint16_t* hdr = snapshot.hdrRgba.data() + static_cast<size_t>((y * snapshot.width + x) * 4);
-  hdr[0] = FloatToHalf(SrgbToLinear(r / 255.0f));
-  hdr[1] = FloatToHalf(SrgbToLinear(g / 255.0f));
-  hdr[2] = FloatToHalf(SrgbToLinear(b / 255.0f));
+  static const auto linear = [] {
+    std::array<uint16_t, 256> values{};
+    for (size_t i = 0; i < values.size(); ++i) values[i] = FloatToHalf(SrgbToLinear(i / 255.f));
+    return values;
+  }();
+  hdr[0] = linear[r];
+  hdr[1] = linear[g];
+  hdr[2] = linear[b];
   hdr[3] = FloatToHalf(1.0f);
 }
 
@@ -599,7 +610,7 @@ bool DesktopCapture::Capture(DesktopSnapshot& snapshot, std::wstring& error) {
   for (int attempt = 0; attempt < 3; ++attempt) {
     DesktopSnapshot candidate;
     std::wstring attemptError;
-    if (CaptureDxgi(candidate, attemptError)) {
+    if (CaptureOnce(candidate, attemptError, attempt == 0)) {
       if (!SnapshotIsBlank(candidate)) {
         snapshot = std::move(candidate);
         return true;
@@ -681,7 +692,7 @@ bool DesktopCapture::CaptureBurst(int frameCount, double intervalSeconds,
   return false;
 }
 
-bool DesktopCapture::CaptureDxgi(DesktopSnapshot& snapshot, std::wstring& error) {
+bool DesktopCapture::CaptureOnce(DesktopSnapshot& snapshot, std::wstring& error, bool fastSdr) {
   const auto outputs = EnumerateOutputs();
   if (outputs.empty()) { error = L"没有找到活动显示器。"; return false; }
   // The half-float HDR buffer is only consumed when at least one output carries an HDR color
@@ -696,6 +707,37 @@ bool DesktopCapture::CaptureDxgi(DesktopSnapshot& snapshot, std::wstring& error)
     RECT united{};
     UnionRect(&united, &virtualBounds, &outputs[i].description.DesktopCoordinates);
     virtualBounds = united;
+  }
+  // On a normal SDR desktop a single virtual-screen blit avoids creating a
+  // D3D device and a duplication session on each monitor for every hotkey.
+  // Never cache a frame or keep duplication running while the tray is idle.
+  if (fastSdr && !anyHdr && outputs.size() == static_cast<size_t>(GetSystemMetrics(SM_CMONITORS)) &&
+      std::all_of(outputs.begin(), outputs.end(), [](const OutputInfo& output) {
+        return output.description.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+      })) {
+    DesktopSnapshot quick;
+    std::wstring ignored;
+    if (CaptureGdi(quick, ignored) && EqualRect(&quick.virtualBounds, &virtualBounds)) {
+      // Check each monitor separately. An inaccessible secondary output can
+      // be all black even if the rest of the desktop looks valid.
+      const bool complete = std::all_of(outputs.begin(), outputs.end(), [&](const OutputInfo& output) {
+        const auto& r = output.description.DesktopCoordinates;
+        const LONG stepX = std::max(1L, (r.right - r.left) / 64);
+        const LONG stepY = std::max(1L, (r.bottom - r.top) / 64);
+        for (LONG y = r.top; y < r.bottom; y += stepY) {
+          const auto* row = quick.bgra.data() + static_cast<size_t>(y - virtualBounds.top) * quick.bgraStride;
+          for (LONG x = r.left; x < r.right; x += stepX) {
+            const auto* p = row + (x - virtualBounds.left) * 4;
+            if (p[0] || p[1] || p[2]) return true;
+          }
+        }
+        return false;
+      });
+      if (complete && !SnapshotIsBlank(quick)) {
+        snapshot = std::move(quick);
+        return true;
+      }
+    }
   }
   snapshot.virtualBounds = virtualBounds;
   snapshot.width = virtualBounds.right - virtualBounds.left;
@@ -875,14 +917,13 @@ bool DesktopCapture::CaptureGdi(DesktopSnapshot& snapshot, std::wstring& error) 
   }
   snapshot.virtualBounds = {x, y, x + width, y + height};
   snapshot.width = width; snapshot.height = height; snapshot.bgraStride = width * 4;
-  snapshot.bgra.assign(static_cast<uint8_t*>(bits), static_cast<uint8_t*>(bits) +
-                       static_cast<size_t>(snapshot.bgraStride * height));
-  // The GDI fallback never produces HDR regions, so snapshot.hasHdr stays false and the
-  // half-float HDR buffer is never consumed by the exporter. Just fix the undefined alpha.
-  for (int py = 0; py < height; ++py) {
-    uint8_t* row = snapshot.bgra.data() + static_cast<size_t>(py * snapshot.bgraStride);
-    for (int px = 0; px < width; ++px) row[px * 4 + 3] = 255;
-  }
+  // DIB memory is read directly. Complete any batched GDI writes first.
+  GdiFlush();
+  const size_t pixels = static_cast<size_t>(width) * height;
+  snapshot.bgra.resize(pixels * 4);
+  const auto* src = static_cast<const uint32_t*>(bits);
+  auto* dst = reinterpret_cast<uint32_t*>(snapshot.bgra.data());
+  for (size_t i = 0; i < pixels; ++i) dst[i] = src[i] | 0xFF000000u;
   return true;
 }
 

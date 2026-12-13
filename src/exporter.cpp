@@ -1,6 +1,6 @@
 #include "exporter.hpp"
 
-#include "arrow.hpp"
+#include "annotation.hpp"
 
 #include <d2d1.h>
 #include <dwrite.h>
@@ -16,12 +16,6 @@
 
 namespace rc {
 namespace {
-
-D2D1_COLOR_F D2DColor(const ColorSetting& color, float opacity = 1.0f) {
-  const uint32_t value = color.rgba;
-  return D2D1::ColorF(((value >> 24) & 0xFF) / 255.0f, ((value >> 16) & 0xFF) / 255.0f,
-                      ((value >> 8) & 0xFF) / 255.0f, (value & 0xFF) / 255.0f * opacity);
-}
 
 // The integral of a Gaussian over a rectangle separates into two 1-D
 // lookups. Only the margin is shaded, with no blur of the captured pixels.
@@ -141,131 +135,9 @@ void DrawVectorCommands(ID2D1RenderTarget* target, ID2D1Factory* d2dFactory,
   ComPtr<IDWriteFactory> dwriteFactory;
   DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                       reinterpret_cast<IUnknown**>(dwriteFactory.GetAddressOf()));
-  ComPtr<ID2D1StrokeStyle> roundStroke;
-  if (d2dFactory) {
-    d2dFactory->CreateStrokeStyle(
-        D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-                                    D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND,
-                                    10.0f, D2D1_DASH_STYLE_SOLID, 0.0f), nullptr, 0, &roundStroke);
-  }
-  const auto drawRoundPath = [&](const std::vector<PointF>& points, const D2D1_COLOR_F& color,
-                                 float width) {
-    if (points.empty()) return;
-    ComPtr<ID2D1SolidColorBrush> brush;
-    target->CreateSolidColorBrush(color, &brush);
-    if (points.size() == 1) {
-      target->FillEllipse({{points.front().x + offsetX, points.front().y + offsetY},
-                           width * 0.5f, width * 0.5f}, brush.Get());
-      return;
-    }
-    if (!d2dFactory) return;
-    ComPtr<ID2D1PathGeometry> geometry;
-    if (FAILED(d2dFactory->CreatePathGeometry(&geometry))) return;
-    ComPtr<ID2D1GeometrySink> sink;
-    if (FAILED(geometry->Open(&sink))) return;
-    sink->BeginFigure({points.front().x + offsetX, points.front().y + offsetY}, D2D1_FIGURE_BEGIN_HOLLOW);
-    for (size_t i = 1; i < points.size(); ++i)
-      sink->AddLine({points[i].x + offsetX, points[i].y + offsetY});
-    sink->EndFigure(D2D1_FIGURE_END_OPEN);
-    if (FAILED(sink->Close())) return;
-    target->DrawGeometry(geometry.Get(), brush.Get(), width, roundStroke.Get());
-  };
-  const auto drawPressurePath = [&](const PenCommand& pen, const D2D1_COLOR_F& color) {
-    if (pen.points.empty()) return;
-    if (pen.widthScales.empty()) {
-      drawRoundPath(pen.points, color, pen.style.width);
-      return;
-    }
-    ComPtr<ID2D1SolidColorBrush> brush;
-    target->CreateSolidColorBrush(color, &brush);
-    const auto center = [&](size_t index) {
-      return D2D1::Point2F(pen.points[index].x + offsetX, pen.points[index].y + offsetY);
-    };
-    const auto dot = [&](size_t index) {
-      const float radius = PenPointWidth(pen, index) * 0.5f;
-      target->FillEllipse({center(index), radius, radius}, brush.Get());
-    };
-    dot(0);
-    for (size_t index = 1; index < pen.points.size(); ++index) {
-      const float width = (PenPointWidth(pen, index - 1) + PenPointWidth(pen, index)) * 0.5f;
-      target->DrawLine(center(index - 1), center(index), brush.Get(), width, roundStroke.Get());
-      dot(index);
-    }
-  };
-  for (const EditCommand& command : commands) {
-    if (const auto* pen = std::get_if<PenCommand>(&command)) {
-      drawPressurePath(*pen, D2DColor(pen->style.color, pen->style.opacity));
-    } else if (const auto* shape = std::get_if<ShapeCommand>(&command)) {
-      const RectF rect = NormalizeRect(shape->start, shape->end);
-      const D2D1_RECT_F d2dRect{rect.left + offsetX, rect.top + offsetY,
-                               rect.right + offsetX, rect.bottom + offsetY};
-      ComPtr<ID2D1SolidColorBrush> stroke;
-      target->CreateSolidColorBrush(D2DColor(shape->style.stroke.color, shape->style.stroke.opacity), &stroke);
-      ComPtr<ID2D1SolidColorBrush> fill;
-      if (shape->style.fillOpacity > 0) {
-        target->CreateSolidColorBrush(D2DColor(shape->style.fill, shape->style.fillOpacity), &fill);
-      }
-      switch (shape->kind) {
-        case ShapeKind::Rectangle:
-          if (fill) target->FillRectangle(d2dRect, fill.Get());
-          target->DrawRectangle(d2dRect, stroke.Get(), shape->style.stroke.width); break;
-        case ShapeKind::Ellipse: {
-          D2D1_ELLIPSE ellipse{{(d2dRect.left + d2dRect.right) / 2, (d2dRect.top + d2dRect.bottom) / 2},
-                               (d2dRect.right - d2dRect.left) / 2, (d2dRect.bottom - d2dRect.top) / 2};
-          if (fill) target->FillEllipse(ellipse, fill.Get());
-          target->DrawEllipse(ellipse, stroke.Get(), shape->style.stroke.width); break;
-        }
-        case ShapeKind::Line: {
-          const D2D1_POINT_2F start{shape->start.x + offsetX, shape->start.y + offsetY};
-          const D2D1_POINT_2F end{shape->end.x + offsetX, shape->end.y + offsetY};
-          target->DrawLine(start, end, stroke.Get(), shape->style.stroke.width);
-          break;
-        }
-        case ShapeKind::Arrow: {
-          const D2D1_POINT_2F start{shape->start.x + offsetX, shape->start.y + offsetY};
-          const D2D1_POINT_2F end{shape->end.x + offsetX, shape->end.y + offsetY};
-          DrawArrow(target, d2dFactory, start, end,
-                    D2DColor(shape->style.stroke.color, shape->style.stroke.opacity),
-                    shape->style.stroke.width);
-          break;
-        }
-      }
-    } else if (const auto* text = std::get_if<TextCommand>(&command); text && dwriteFactory) {
-      ComPtr<IDWriteTextFormat> format;
-      if (FAILED(dwriteFactory->CreateTextFormat(text->style.fontFamily.c_str(), nullptr,
-          DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-          text->style.size, L"zh-CN", &format))) continue;
-      format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-      format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-      format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-      const float originX = text->origin.x + offsetX, originY = text->origin.y + offsetY;
-      const auto draw = [&](float drawOffsetX, float drawOffsetY, D2D1_COLOR_F color) {
-        ComPtr<ID2D1SolidColorBrush> brush;
-        if (FAILED(target->CreateSolidColorBrush(color, &brush))) return;
-        if (!text->style.vertical) {
-          target->DrawTextW(text->text.data(), static_cast<UINT32>(text->text.size()), format.Get(),
-                            D2D1::RectF(originX + drawOffsetX, originY + drawOffsetY,
-                                         originX + drawOffsetX + 4096, originY + drawOffsetY + 4096),
-                            brush.Get());
-        } else {
-          float x = originX + drawOffsetX, y = originY + drawOffsetY;
-          const float advance = text->style.size * 1.16f;
-          for (wchar_t character : text->text) {
-            if (character == L'\r') continue;
-            if (character == L'\n') { x += advance; y = originY + drawOffsetY; continue; }
-            target->DrawTextW(&character, 1, format.Get(),
-                              D2D1::RectF(x, y, x + advance, y + advance), brush.Get());
-            y += advance;
-          }
-        }
-      };
-      if (text->style.shadow) {
-        const float offset = std::clamp(text->style.size * 0.08f, 2.0f, 5.0f);
-        draw(offset, offset, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.68f));
-      }
-      draw(0.0f, 0.0f, D2DColor(text->style.color, text->style.opacity));
-    }
-  }
+  AnnotationLayer layer;
+  for (const auto& command : commands)
+    layer.Draw(target, d2dFactory, dwriteFactory.Get(), command, offsetX, offsetY);
 }
 
 }  // namespace

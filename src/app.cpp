@@ -1,4 +1,5 @@
 #include "app.hpp"
+#include "slider.hpp"
 
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -67,8 +68,7 @@ constexpr COLORREF kTextDim = RGB(151, 167, 190);
 constexpr RECT kShortcutCard{18, 60, 730, 210};
 constexpr RECT kOutputCard{18, 222, 422, 466};
 constexpr RECT kBehaviorCard{434, 222, 730, 466};
-constexpr RECT kQualityValue{346, 338, 404, 370};
-constexpr RECT QualitySliderRect() { return {136, 340, 332, 368}; }
+constexpr RECT kQualityCell{136, 340, 404, 340 + slider::height};
 
 void DrawPanelButton(HDC dc, const RECT& rect, COLORREF fill, COLORREF border, int diameter) {
   const int saved = SaveDC(dc);
@@ -78,20 +78,6 @@ void DrawPanelButton(HDC dc, const RECT& rect, COLORREF fill, COLORREF border, i
   SetDCPenColor(dc, border);
   RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, diameter, diameter);
   RestoreDC(dc, saved);
-}
-
-const wchar_t* SettingsTypeface() {
-  LOGFONTW query{};
-  query.lfCharSet = DEFAULT_CHARSET;
-  wcscpy_s(query.lfFaceName, L"MiSans");
-  HDC dc = GetDC(nullptr);
-  bool available = false;
-  EnumFontFamiliesExW(dc, &query, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM flag) -> int {
-    *reinterpret_cast<bool*>(flag) = true;
-    return 0;
-  }, reinterpret_cast<LPARAM>(&available), 0);
-  ReleaseDC(nullptr, dc);
-  return available ? L"MiSans" : L"Microsoft YaHei UI";
 }
 
 bool IsToggleId(int id) {
@@ -311,7 +297,7 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case kCommandAutoStart:
           config_.launchAtLogin = !config_.launchAtLogin; UpdateAutoStart(); SaveConfig(); break;
         case kCommandAbout: {
-          std::wstring text = L"RC-ScreenShot 0.7.8\r\n\r\n原生 C++20 / DXGI / Direct2D 截图工具\r\n\r\n";
+          std::wstring text = L"RC-ScreenShot 0.7.9\r\n\r\n原生 C++20 / DXGI / Direct2D 截图工具\r\n\r\n";
           HRSRC resource = FindResourceW(instance_, MAKEINTRESOURCEW(101), RT_RCDATA);
           if (resource) {
             HGLOBAL loaded = LoadResource(instance_, resource);
@@ -496,7 +482,7 @@ void Application::ShowSettings() {
   if (!settingsPanelBrush_) settingsPanelBrush_ = CreateSolidBrush(kCardStart);
   if (!settingsControlBrush_) settingsControlBrush_ = CreateSolidBrush(kControlFill);
   if (!settingsFont_) {
-    const auto* face = SettingsTypeface();
+    const auto* face = AppTypeface();
     const auto makeFont = [face](int size, int weight) {
       return CreateFontW(-size, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
@@ -690,17 +676,23 @@ LRESULT Application::HandleSettingsMessage(HWND hwnd, UINT message, WPARAM wPara
       const bool focused = GetFocus() == GetDlgItem(hwnd, id);
       DrawPanelButton(dc, SettingsInputFrameRect(id), kControlFill, focused ? kAccentBorder : kControlBorder, 12);
     }
-    const RECT track = QualitySliderRect(); const int lineY = (track.top + track.bottom) / 2;
+    const RECT track = slider::Track(kQualityCell);
+    const int lineY = (track.top + track.bottom) / 2;
+    DrawPanelButton(dc, kQualityCell, kControlFill, kControlBorder, 14);
     const int thumbX = track.left + (track.right - track.left) * (config_.jpegQuality - 1) / 99;
     DrawPanelButton(dc, {track.left, lineY - 2, track.right, lineY + 2}, kControlBorder, kControlBorder, 4);
     if (thumbX > track.left)
       DrawPanelButton(dc, {track.left, lineY - 2, thumbX, lineY + 2}, kAccentBorder, kAccentBorder, 4);
     DrawPanelButton(dc, {thumbX - 6, lineY - 6, thumbX + 6, lineY + 6}, kTextBright, kAccentBorder, 12);
     SetBkMode(dc, TRANSPARENT); SetTextColor(dc, kTextNormal); SelectObject(dc, settingsSmallFont_);
-    RECT quality = kQualityValue;
-    DrawPanelButton(dc, quality, kControlFill, kControlBorder, 12);
+    RECT quality = slider::ValueRect(kQualityCell);
+    RECT low{kQualityCell.left, track.top, track.left, track.bottom};
+    RECT high{track.right, track.top, quality.left, track.bottom};
+    SelectObject(dc, settingsHintFont_);
+    DrawTextW(dc, L"低", -1, &low, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(dc, L"高", -1, &high, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     const std::wstring qualityText = std::to_wstring(config_.jpegQuality) + L"%";
-    DrawTextW(dc, qualityText.c_str(), -1, &quality, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(dc, qualityText.c_str(), -1, &quality, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     EndPaint(hwnd, &paint);
     // The cards were just painted over the child controls, so invalidate the
     // children to paint themselves again on top.  They repaint in the same
@@ -717,8 +709,17 @@ LRESULT Application::HandleSettingsMessage(HWND hwnd, UINT message, WPARAM wPara
   }
   if (message == WM_LBUTTONDOWN) {
     POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-    if (Contains(QualitySliderRect(), point)) {
+    if (Contains(slider::HitArea(kQualityCell), point)) {
       settingsSliderDragging_ = true; SetCapture(hwnd); UpdateQualitySlider(hwnd, point.x); return 0;
+    }
+  } else if (message == WM_MOUSEWHEEL && !settingsSliderDragging_) {
+    POINT mouse{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    ScreenToClient(hwnd, &mouse);
+    if (Contains(kQualityCell, mouse)) {
+      const int steps = slider::WheelSteps(qualityWheelDelta_, GET_WHEEL_DELTA_WPARAM(wParam));
+      config_.jpegQuality = std::clamp(config_.jpegQuality + steps, 1, 100);
+      InvalidateRect(hwnd, &kQualityCell, FALSE);
+      return 0;
     }
   } else if (message == WM_MOUSEMOVE && settingsSliderDragging_) {
     UpdateQualitySlider(hwnd, GET_X_LPARAM(lParam)); return 0;
@@ -1106,13 +1107,9 @@ bool Application::ReadSettings(HWND hwnd) {
 }
 
 void Application::UpdateQualitySlider(HWND hwnd, int x) {
-  const RECT track = QualitySliderRect();
-  const float t = std::clamp((x - track.left) / static_cast<float>(track.right - track.left), 0.0f, 1.0f);
-  config_.jpegQuality = std::clamp(static_cast<int>(std::lround(1.0f + t * 99.0f)), 1, 100);
-  RECT dirty = track;
-  dirty.right = kQualityValue.right;  // extend past the numeric readout drawn by WM_PAINT
-  InflateRect(&dirty, 6, 6);
-  InvalidateRect(hwnd, &dirty, FALSE);
+  const float t = slider::Ratio(kQualityCell, x);
+  config_.jpegQuality = static_cast<int>(std::lround(1.0f + t * 99.0f));
+  InvalidateRect(hwnd, &kQualityCell, FALSE);
 }
 
 bool Application::UpdateAutoStart(std::wstring* error) {

@@ -1,6 +1,7 @@
 #include "overlay.hpp"
 
-#include "arrow.hpp"
+#include "annotation.hpp"
+#include "slider.hpp"
 #include "stitch.hpp"
 
 #include <commdlg.h>
@@ -97,14 +98,12 @@ constexpr int kToolbarLongWidth = 320;
 constexpr int kToolbarLongWide = 45;
 constexpr int kToolbarLongFinish = 60;
 constexpr int kToolbarSecondaryTop = kToolbarSelectHeight;
-constexpr int kToolbarSecondaryHeight = 28;
+constexpr int kToolbarSecondaryHeight = slider::height;
 constexpr int kToolbarPropertyTop = kToolbarSecondaryTop + kToolbarSecondaryHeight + kToolbarToolGap;
 constexpr int kToolbarEditHeight = kToolbarPropertyTop + kToolbarSecondaryHeight + kToolbarMargin;
-constexpr int kSwatchGap = 4;
-constexpr int kToolbarPresetStep = 20;
-constexpr int kToolbarPresetSize = 20;
-constexpr int kToolbarPropertyGap = 6;
-constexpr int kToolbarPillWidth = 54;
+constexpr int kPropertyInset = 8;
+constexpr int kPropertyMiddle = 204;
+constexpr int kPropertyMiddleBurst = 184;
 constexpr std::wstring_view kTextPlaceholder = L"输入文字";
 
 float SnapshotAnimationEase(float rawProgress, bool expanding) {
@@ -173,7 +172,7 @@ enum ContextCommand : UINT {
   kContextMosaicBlur,
   kContextTextHorizontal,
   kContextTextVertical,
-  kContextTextShadow,
+  kContextTextOutline,
   kContextUndo = 5600,
   kContextRedo,
   kContextCopy,
@@ -257,11 +256,17 @@ RectF CommandBounds(const EditCommand& command) {
   if (const auto* pen = std::get_if<PenCommand>(&command)) {
     if (pen->points.empty()) return {};
     RectF bounds = EmptyBounds();
-    for (const PointF point : pen->points) IncludePoint(bounds, point);
+    for (const auto& sample : PenTrace(*pen)) IncludePoint(bounds, sample.point);
     return Inflate(bounds, std::max(4.0f, PenMaximumWidth(*pen) * 0.5f + 2.0f));
   }
   if (const auto* shape = std::get_if<ShapeCommand>(&command)) {
-    const RectF bounds = NormalizeRect(shape->start, shape->end);
+    RectF bounds = NormalizeRect(shape->start, shape->end);
+    if (shape->kind == ShapeKind::Arrow) {
+      const auto arrow = MakeArrowPath(*shape);
+      IncludePoint(bounds, arrow.left);
+      IncludePoint(bounds, arrow.right);
+      for (int i = 1; i <= 48; ++i) IncludePoint(bounds, arrow.At(i / 48.f));
+    }
     return Inflate(bounds, std::max(4.0f, shape->style.stroke.width * 0.5f + 2.0f));
   }
   if (const auto* mosaic = std::get_if<MosaicCommand>(&command)) {
@@ -289,6 +294,7 @@ RectF CommandBounds(const EditCommand& command) {
       currentColumnLength = 0;
       continue;
     }
+    if (IS_LOW_SURROGATE(character)) continue;
     lineWidth += text->style.size * (character >= 0x2E80 ? 1.0f : 0.62f);
     ++currentColumnLength;
   }
@@ -298,11 +304,11 @@ RectF CommandBounds(const EditCommand& command) {
     const RectF bounds{text->origin.x, text->origin.y,
                       text->origin.x + std::max(advance, static_cast<float>(lines) * advance),
                       text->origin.y + std::max(advance, static_cast<float>(maxColumnLength) * advance)};
-    return text->style.shadow ? Inflate(bounds, std::max(2.0f, text->style.size * 0.08f)) : bounds;
+    return text->style.outline ? Inflate(bounds, text->style.outlineWidth) : bounds;
   }
   const RectF bounds{text->origin.x, text->origin.y, text->origin.x + std::max(advance, maxLineWidth),
                      text->origin.y + std::max(advance, static_cast<float>(lines) * text->style.size * 1.25f)};
-  return text->style.shadow ? Inflate(bounds, std::max(2.0f, text->style.size * 0.08f)) : bounds;
+  return text->style.outline ? Inflate(bounds, text->style.outlineWidth) : bounds;
 }
 
 bool NearRect(const RectF& bounds, PointF point, float radius) {
@@ -310,50 +316,52 @@ bool NearRect(const RectF& bounds, PointF point, float radius) {
          point.y >= bounds.top - radius && point.y <= bounds.bottom + radius;
 }
 
-float DistanceToRectEdge(const RectF& bounds, PointF point) {
-  const float left = std::abs(point.x - bounds.left);
-  const float right = std::abs(point.x - bounds.right);
-  const float top = std::abs(point.y - bounds.top);
-  const float bottom = std::abs(point.y - bounds.bottom);
-  return std::min({left, right, top, bottom});
-}
-
 bool HitCommandGeometry(const EditCommand& command, PointF point) {
   if (const auto* pen = std::get_if<PenCommand>(&command)) {
-    const float radius = std::max(5.0f, PenMaximumWidth(*pen) * 0.5f + 4.0f);
-    if (pen->points.size() == 1) return std::hypot(point.x - pen->points.front().x,
-                                                    point.y - pen->points.front().y) <= radius;
-    for (size_t i = 1; i < pen->points.size(); ++i) {
-      if (DistanceToSegment(point, pen->points[i - 1], pen->points[i]) <= radius) return true;
+    const auto points = PenTrace(*pen);
+    for (size_t i = 1; i < points.size(); ++i) {
+      const float width = std::max(points[i - 1].width, points[i].width);
+      if (DistanceToSegment(point, points[i - 1].point, points[i].point) <= std::max(5.f, width * .5f + 4)) return true;
     }
     return false;
   }
   if (const auto* shape = std::get_if<ShapeCommand>(&command)) {
-    const RectF bounds = NormalizeRect(shape->start, shape->end);
     const float tolerance = std::max(5.0f, shape->style.stroke.width * 0.5f + 4.0f);
-    if (shape->kind == ShapeKind::Line || shape->kind == ShapeKind::Arrow) {
-      if (DistanceToSegment(point, shape->start, shape->end) <= tolerance) return true;
-      if (shape->kind == ShapeKind::Arrow) {
-        const float angle = std::atan2(shape->end.y - shape->start.y, shape->end.x - shape->start.x);
-        const float size = std::max(10.0f, shape->style.stroke.width * 4.0f);
-        const PointF left{shape->end.x - size * std::cos(angle - .55f),
-                          shape->end.y - size * std::sin(angle - .55f)};
-        const PointF right{shape->end.x - size * std::cos(angle + .55f),
-                           shape->end.y - size * std::sin(angle + .55f)};
-        return DistanceToSegment(point, shape->end, left) <= tolerance ||
-               DistanceToSegment(point, shape->end, right) <= tolerance;
+    if (shape->kind == ShapeKind::Line)
+      return DistanceToSegment(point, shape->start, shape->end) <= tolerance;
+    if (shape->kind == ShapeKind::Arrow) {
+      const auto arrow = MakeArrowPath(*shape);
+      PointF previous = arrow.start;
+      for (int i = 1; i <= 48; ++i) {
+        const auto next = arrow.At(i / 48.f);
+        if (DistanceToSegment(point, previous, next) <= tolerance) return true;
+        previous = next;
       }
-      return false;
+      if (DistanceToSegment(point, arrow.left, arrow.tip) <= tolerance ||
+          DistanceToSegment(point, arrow.right, arrow.tip) <= tolerance) return true;
+      if (shape->arrow.kind == ArrowKind::Open || shape->arrow.kind == ArrowKind::Curve) return false;
+      if (DistanceToSegment(point, arrow.left, arrow.right) <= tolerance) return true;
+      if (shape->arrow.kind != ArrowKind::Filled) return false;
+      const auto side = [&](PointF a, PointF b) {
+        return (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x) > 0;
+      };
+      const bool inside = side(arrow.left, arrow.tip);
+      return inside == side(arrow.tip, arrow.right) && inside == side(arrow.right, arrow.left);
     }
-    if (shape->style.fillOpacity > 0 && Contains(bounds, point)) return true;
+    const RectF bounds = NormalizeRect(shape->start, shape->end);
     if (!NearRect(bounds, point, tolerance)) return false;
-    if (shape->kind == ShapeKind::Rectangle)
-      return DistanceToRectEdge(bounds, point) <= tolerance;
-    const float rx = std::max(0.5f, (bounds.right - bounds.left) * 0.5f);
-    const float ry = std::max(0.5f, (bounds.bottom - bounds.top) * 0.5f);
-    const float nx = (point.x - (bounds.left + bounds.right) * 0.5f) / rx;
-    const float ny = (point.y - (bounds.top + bounds.bottom) * 0.5f) / ry;
-    return std::abs(std::hypot(nx, ny) - 1.0f) * std::min(rx, ry) <= tolerance;
+    const float rx = std::max(.5f, (bounds.right - bounds.left) * .5f);
+    const float ry = std::max(.5f, (bounds.bottom - bounds.top) * .5f);
+    const float x = std::abs(point.x - (bounds.left + bounds.right) * .5f);
+    const float y = std::abs(point.y - (bounds.top + bounds.bottom) * .5f);
+    float distance;
+    if (shape->kind == ShapeKind::Rectangle) {
+      const float radius = CornerRadius(*shape), qx = x - rx + radius, qy = y - ry + radius;
+      distance = std::hypot(std::max(0.f, qx), std::max(0.f, qy)) + std::min(0.f, std::max(qx, qy)) - radius;
+    } else {
+      distance = (std::hypot(x / rx, y / ry) - 1) * std::min(rx, ry);
+    }
+    return std::abs(distance) <= tolerance || (shape->style.fillOpacity > 0 && distance < 0);
   }
   if (const auto* mosaic = std::get_if<MosaicCommand>(&command)) {
     if (!mosaic->brush) return Contains(Inflate(mosaic->bounds, 2.0f), point);
@@ -568,6 +576,9 @@ bool CaptureOverlay::Show(std::wstring& error) {
   ShowWindow(hwnd_, SW_SHOW);
   SetForegroundWindow(hwnd_);
   SetFocus(hwnd_);
+  // Submit the frozen frame before the detector can start scanning those
+  // same pixels. WM_PAINT otherwise waits behind the input queue.
+  UpdateWindow(hwnd_);
   BeginWindowEnumeration();
   BeginUnitDetection();
   return true;
@@ -914,7 +925,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
       }
       if (propertySliderDragging_) {
         UpdateSlider(point);
-        propertySliderDragging_.reset();
+        FinishSlider();
         if (GetCapture() == hwnd_) ReleaseCapture();
         EndSettingPreview();
         if (longPreview_ && ActiveMosaic()) RebuildLongMosaicPixels();
@@ -937,7 +948,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
       longCropOnThumb_ = false;
       if (propertySliderDragging_) {
         if (longPreview_ && ActiveMosaic()) RebuildLongMosaicPixels();
-        propertySliderDragging_.reset();
+        FinishSlider();
         EndSettingPreview();
       }
       InvalidateRect(hwnd_, nullptr, FALSE); return 0;
@@ -999,8 +1010,11 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
         return 0;
       }
       return 0;
-    case WM_MOUSEWHEEL:
-      if (drawing_) return 0;
+    case WM_MOUSEWHEEL: {
+      if (drawing_ || propertySliderDragging_ || toolbarDragging_) return 0;
+      POINT mouse{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      ScreenToClient(hwnd_, &mouse);
+      if (StepSlider(mouse, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
       if (longPreview_) {
         // Wheel scrolls the stitched image at 100% zoom.  Direction follows
         // the image-viewer convention (wheel down reveals the lower part of
@@ -1030,6 +1044,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
         InvalidateRect(hwnd_, nullptr, FALSE);
       }
       return 0;
+    }
     case WM_KEYDOWN: {
       const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
       const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -1199,6 +1214,7 @@ void CaptureOverlay::DiscardDeviceResources() {
   textBackdropValid_ = false;
   desktopBitmap_.Reset();
   DiscardSnapshotThumbnails();
+  annotationLayer_.Reset();
   renderTarget_.Reset();
 }
 
@@ -2072,7 +2088,7 @@ void CaptureOverlay::DrawSnapshotSwitcher() {
     const auto thumbnailTextBrush = brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f));
     ComPtr<IDWriteTextFormat> thumbnailTextFormat;
     if (dwriteFactory_) {
-      dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+      dwriteFactory_->CreateTextFormat(AppTypeface(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
           DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"zh-CN", &thumbnailTextFormat);
       if (thumbnailTextFormat) {
         thumbnailTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -2210,6 +2226,13 @@ void CaptureOverlay::DrawSettingPreview() {
   ComPtr<ID2D1SolidColorBrush> brush;
   ComPtr<ID2D1SolidColorBrush> outline;
   if (tool_ == Tool::Pen) {
+    if (propertySliderDragging_ == PropertyAction::Stabilization) {
+      PenCommand sample{{}, config_.pen, {}, config_.penStabilization};
+      for (int i = -15; i <= 15; ++i)
+        sample.points.push_back({x + i * 3.f, y + 10 * std::sin(i * .22f) + (i % 2 ? 2.f : -2.f)});
+      annotationLayer_.Draw(renderTarget_.Get(), d2dFactory_.Get(), dwriteFactory_.Get(), sample);
+      return;
+    }
     renderTarget_->CreateSolidColorBrush(ColorFromSetting(config_.pen.color, config_.pen.opacity * .20f), &brush);
     renderTarget_->CreateSolidColorBrush(ColorFromSetting(config_.pen.color,
                                                           std::min(1.0f, config_.pen.opacity + .2f)), &outline);
@@ -2249,33 +2272,15 @@ void CaptureOverlay::DrawSettingPreview() {
   const ShapeSetting shapeStyle = tool_ == Tool::Rectangle ? config_.rectangle
                                : tool_ == Tool::Ellipse ? config_.ellipse
                                : ShapeSetting{tool_ == Tool::Line ? config_.line : config_.arrow, {}, 0.0f};
-  renderTarget_->CreateSolidColorBrush(ColorFromSetting(shapeStyle.stroke.color, shapeStyle.stroke.opacity), &brush);
-  if (shapeStyle.fillOpacity > 0.0f)
-    renderTarget_->CreateSolidColorBrush(ColorFromSetting(shapeStyle.fill, shapeStyle.fillOpacity), &outline);
-  const float width = std::clamp(56.0f + size * 2.0f, 42.0f, 150.0f);
-  const float height = std::clamp(34.0f + size * 1.5f, 28.0f, 100.0f);
-  const float left = std::clamp(x - width * .5f, static_cast<float>(selection_.left),
-                                static_cast<float>(selection_.right) - width);
-  const float top = std::clamp(y - height * .5f, static_cast<float>(selection_.top),
-                               static_cast<float>(selection_.bottom) - height);
-  const D2D1_RECT_F rect{left, top, left + width, top + height};
-  if (tool_ == Tool::Rectangle) {
-    if (outline) renderTarget_->FillRectangle(rect, outline.Get());
-    renderTarget_->DrawRectangle(rect, brush.Get(), size);
-  } else if (tool_ == Tool::Ellipse) {
-    const D2D1_ELLIPSE ellipse{{left + width * .5f, top + height * .5f}, width * .5f, height * .5f};
-    if (outline) renderTarget_->FillEllipse(ellipse, outline.Get());
-    renderTarget_->DrawEllipse(ellipse, brush.Get(), size);
-  } else {
-    const D2D1_POINT_2F start{left, top + height * .5f};
-    const D2D1_POINT_2F end{left + width, top + height * .5f};
-    renderTarget_->DrawLine(start, end, brush.Get(), size);
-    if (tool_ == Tool::Arrow) {
-      const float head = std::max(10.0f, size * 4.0f);
-      renderTarget_->DrawLine(end, {end.x - head, end.y - head * .55f}, brush.Get(), size);
-      renderTarget_->DrawLine(end, {end.x - head, end.y + head * .55f}, brush.Get(), size);
-    }
-  }
+  const float width = std::min(86.f + size, static_cast<float>(selection_.right - selection_.left));
+  const float height = std::min(52.f + size, static_cast<float>(selection_.bottom - selection_.top));
+  const float left = std::clamp(x - width * .5f, static_cast<float>(selection_.left), selection_.right - width);
+  const float top = std::clamp(y - height * .5f, static_cast<float>(selection_.top), selection_.bottom - height);
+  const auto kind = tool_ == Tool::Rectangle ? ShapeKind::Rectangle : tool_ == Tool::Ellipse ? ShapeKind::Ellipse
+                  : tool_ == Tool::Line ? ShapeKind::Line : ShapeKind::Arrow;
+  ShapeCommand sample{kind, {left, top}, {left + width, top + height}, shapeStyle, config_.arrowOptions};
+  if (kind == ShapeKind::Line || kind == ShapeKind::Arrow) sample.start.y = sample.end.y = top + height * .5f;
+  annotationLayer_.Draw(renderTarget_.Get(), d2dFactory_.Get(), dwriteFactory_.Get(), sample);
 }
 
 void CaptureOverlay::BeginWindowEnumeration() {
@@ -2774,7 +2779,7 @@ void CaptureOverlay::StartDrawing(PointF local) {
   if (tool_ == Tool::Pen) {
     penLastSampleTime_ = std::chrono::steady_clock::now();
     penWidthScale_ = 1.0f;
-    previewCommand_ = PenCommand{{local}, config_.pen, {penWidthScale_}};
+    previewCommand_ = PenCommand{{local}, config_.pen, {penWidthScale_}, config_.penStabilization};
   }
   else if (tool_ == Tool::MosaicBrush) previewCommand_ = MosaicCommand{true, {local}, {}, config_.mosaicStyle,
       config_.mosaicBrushSize, config_.mosaicPixelSize, config_.mosaicBlurRadius, 0.0f};
@@ -2788,7 +2793,9 @@ void CaptureOverlay::StartDrawing(PointF local) {
                      : tool_ == Tool::Line ? ShapeKind::Line : ShapeKind::Arrow;
     ShapeSetting style = kind == ShapeKind::Rectangle ? config_.rectangle : kind == ShapeKind::Ellipse ? config_.ellipse
                          : ShapeSetting{kind == ShapeKind::Line ? config_.line : config_.arrow, {}, 0};
-    previewCommand_ = ShapeCommand{kind, local, local, style};
+    ShapeCommand shape{kind, local, local, style};
+    if (kind == ShapeKind::Arrow) InitializeArrow(shape, config_.arrowOptions);
+    previewCommand_ = shape;
   }
 }
 
@@ -2914,6 +2921,7 @@ void CaptureOverlay::SelectTool(Tool tool) {
   textPlacementReleasePending_ = false;
   tooltipVisible_ = false;
   tool_ = tool;
+  wheelSlider_.reset();
   if (tool_ != Tool::Select) selectedCommand_.reset();
   commandAdjustment_ = SelectionAdjustment::None;
   commandBeforeAdjust_.reset();
@@ -2934,7 +2942,7 @@ void CaptureOverlay::HandleEscape() {
     if (toolbarDragging_) toolbarPosition_ = toolbarPositionStart_;
     toolbarDragging_ = false;
     if (propertySliderDragging_ && longPreview_ && ActiveMosaic()) RebuildLongMosaicPixels();
-    propertySliderDragging_.reset();
+    FinishSlider();
     EndSettingPreview();
     if (GetCapture() == hwnd_) ReleaseCapture();
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -3007,7 +3015,7 @@ void CaptureOverlay::ReturnToSelection() {
   drawing_ = false;
   selecting_ = false;
   toolbarDragging_ = false;
-  propertySliderDragging_.reset();
+  FinishSlider();
   previewCommand_.reset();
   selectedCommand_.reset();
   textEditingCommand_.reset();
@@ -3163,7 +3171,7 @@ void CaptureOverlay::DrawDocument() {
   const auto placeholderCommand = [&] {
     TextSetting style = textInputStyle_;
     style.opacity *= 0.35f;
-    style.shadow = false;
+    style.outline = false;
     return TextCommand{textOrigin_, std::wstring(kTextPlaceholder), style};
   };
   std::vector<EditCommand> commands;
@@ -3227,64 +3235,16 @@ void CaptureOverlay::DrawDocument() {
     if (FAILED(sink->Close())) return;
     renderTarget_->DrawGeometry(geometry.Get(), brush.Get(), width, roundStroke.Get());
   };
-  const auto drawPressurePath = [&](const PenCommand& pen, const D2D1_COLOR_F& color) {
-    if (pen.points.empty()) return;
-    if (pen.widthScales.empty()) {
-      drawRoundPath(pen.points, color, pen.style.width);
-      return;
-    }
-    ComPtr<ID2D1SolidColorBrush> brush;
-    renderTarget_->CreateSolidColorBrush(color, &brush);
-    const auto center = [&](size_t index) {
-      return D2D1::Point2F(selection_.left + pen.points[index].x,
-                          selection_.top + pen.points[index].y);
-    };
-    const auto dot = [&](size_t index) {
-      const float radius = PenPointWidth(pen, index) * 0.5f;
-      renderTarget_->FillEllipse({center(index), radius, radius}, brush.Get());
-    };
-    dot(0);
-    for (size_t index = 1; index < pen.points.size(); ++index) {
-      const float width = (PenPointWidth(pen, index - 1) + PenPointWidth(pen, index)) * 0.5f;
-      renderTarget_->DrawLine(center(index - 1), center(index), brush.Get(), width, roundStroke.Get());
-      dot(index);
-    }
-  };
   const size_t committedCount = commands.size() - (previewCommand_ ? 1u : 0u);
   for (size_t commandIndex = 0; commandIndex < commands.size(); ++commandIndex) {
     const EditCommand& command = commands[commandIndex];
-    if (const auto* pen = std::get_if<PenCommand>(&command)) {
-      drawPressurePath(*pen, ColorFromSetting(pen->style.color, pen->style.opacity));
-    } else if (const auto* shape = std::get_if<ShapeCommand>(&command)) {
-      const RectF rect = NormalizeRect(shape->start, shape->end);
-      const D2D1_RECT_F bounds = D2D1::RectF(selection_.left + rect.left, selection_.top + rect.top,
-                                             selection_.left + rect.right, selection_.top + rect.bottom);
-      ComPtr<ID2D1SolidColorBrush> stroke, fill;
-      renderTarget_->CreateSolidColorBrush(ColorFromSetting(shape->style.stroke.color, shape->style.stroke.opacity), &stroke);
-      if (shape->style.fillOpacity > 0) renderTarget_->CreateSolidColorBrush(ColorFromSetting(shape->style.fill, shape->style.fillOpacity), &fill);
-      if (shape->kind == ShapeKind::Rectangle) {
-        if (fill) renderTarget_->FillRectangle(bounds, fill.Get());
-        renderTarget_->DrawRectangle(bounds, stroke.Get(), shape->style.stroke.width);
-      } else if (shape->kind == ShapeKind::Ellipse) {
-        D2D1_ELLIPSE ellipse{{(bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2},
-                             (bounds.right - bounds.left) / 2, (bounds.bottom - bounds.top) / 2};
-        if (fill) renderTarget_->FillEllipse(ellipse, fill.Get());
-        renderTarget_->DrawEllipse(ellipse, stroke.Get(), shape->style.stroke.width);
-      } else if (shape->kind == ShapeKind::Line) {
-        D2D1_POINT_2F start{selection_.left + shape->start.x, selection_.top + shape->start.y};
-        D2D1_POINT_2F end{selection_.left + shape->end.x, selection_.top + shape->end.y};
-        renderTarget_->DrawLine(start, end, stroke.Get(), shape->style.stroke.width);
-      } else {
-        DrawArrow(renderTarget_.Get(), d2dFactory_.Get(),
-                  {selection_.left + shape->start.x, selection_.top + shape->start.y},
-                  {selection_.left + shape->end.x, selection_.top + shape->end.y},
-                  ColorFromSetting(shape->style.stroke.color, shape->style.stroke.opacity),
-                  shape->style.stroke.width);
-      }
-    } else if (const auto* text = std::get_if<TextCommand>(&command)) {
-      if (textEdit_ && editingBackdropIndex == commandIndex) DrawTextEditBackdrop(*text);
-      DrawTextCommand(*text);
-      if (textEdit_ && editingBackdropIndex == commandIndex) DrawTextCaret(*text);
+    if (!std::holds_alternative<MosaicCommand>(command)) {
+      const auto* text = std::get_if<TextCommand>(&command);
+      const bool editing = text && textEdit_ && editingBackdropIndex == commandIndex;
+      if (editing) DrawTextEditBackdrop(*text);
+      annotationLayer_.Draw(renderTarget_.Get(), d2dFactory_.Get(), dwriteFactory_.Get(), command,
+                            static_cast<float>(selection_.left), static_cast<float>(selection_.top));
+      if (editing) DrawTextCaret(*text);
     } else if (const auto* mosaic = std::get_if<MosaicCommand>(&command)) {
       // Committed mosaics live in the baked layer; the in-flight stroke (the
       // trailing preview command) always previews as a light blue trace, same
@@ -3368,45 +3328,9 @@ bool CaptureOverlay::DrawMosaicLayer(std::span<const EditCommand> commands) {
 }
 
 void CaptureOverlay::DrawTextCommand(const TextCommand& command) {
-  ComPtr<IDWriteTextFormat> format;
-  if (FAILED(dwriteFactory_->CreateTextFormat(command.style.fontFamily.c_str(), nullptr,
-      DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-      command.style.size, L"zh-CN", &format))) return;
-  format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-  format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-  format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-  const float originX = (longPreview_ ? 0.0f : static_cast<float>(selection_.left)) + command.origin.x;
-  const float originY = (longPreview_ ? 0.0f : static_cast<float>(selection_.top)) + command.origin.y;
-  const auto draw = [&](float offsetX, float offsetY, D2D1_COLOR_F color) {
-    ComPtr<ID2D1SolidColorBrush> brush;
-    if (FAILED(renderTarget_->CreateSolidColorBrush(color, &brush))) return;
-    if (!command.style.vertical) {
-      const D2D1_RECT_F bounds{originX + offsetX, originY + offsetY,
-                               originX + offsetX + 4096.0f, originY + offsetY + 4096.0f};
-      renderTarget_->DrawTextW(command.text.data(), static_cast<UINT32>(command.text.size()),
-                               format.Get(), bounds, brush.Get());
-      return;
-    }
-    float x = originX + offsetX, y = originY + offsetY;
-    const float advance = command.style.size * 1.16f;
-    for (wchar_t character : command.text) {
-      if (character == L'\r') continue;
-      if (character == L'\n') { x += advance; y = originY + offsetY; continue; }
-      const D2D1_RECT_F cell{x, y, x + advance, y + advance};
-      renderTarget_->DrawTextW(&character, 1, format.Get(), cell, brush.Get());
-      y += advance;
-    }
-  };
-  if (command.style.shadow) {
-    const float offset = std::clamp(command.style.size * 0.08f, 2.0f, 5.0f);
-    const float shadowAlpha = command.style.opacity * 0.22f;
-    draw(-offset, -offset * .35f, D2D1::ColorF(0.0f, 0.0f, 0.0f, shadowAlpha * .20f));
-    draw(offset, -offset * .15f, D2D1::ColorF(0.0f, 0.0f, 0.0f, shadowAlpha * .28f));
-    draw(-offset * .25f, offset, D2D1::ColorF(0.0f, 0.0f, 0.0f, shadowAlpha * .28f));
-    draw(offset * .25f, offset, D2D1::ColorF(0.0f, 0.0f, 0.0f, shadowAlpha * .24f));
-    draw(offset, offset, D2D1::ColorF(0.0f, 0.0f, 0.0f, shadowAlpha * .30f));
-  }
-  draw(0.0f, 0.0f, ColorFromSetting(command.style.color, command.style.opacity));
+  annotationLayer_.Draw(renderTarget_.Get(), d2dFactory_.Get(), dwriteFactory_.Get(), command,
+                     longPreview_ ? 0.f : static_cast<float>(selection_.left),
+                     longPreview_ ? 0.f : static_cast<float>(selection_.top));
 }
 
 void CaptureOverlay::EnsureTextEditBackdrop(const RECT& panel) {
@@ -3602,7 +3526,7 @@ void CaptureOverlay::DrawTextCaret(const TextCommand& command) {
     const UINT32 target = std::min<UINT32>(selStart, static_cast<UINT32>(command.text.size()));
     for (UINT32 i = 0; i < target; ++i) {
       const wchar_t ch = command.text[i];
-      if (ch == L'\r') continue;
+      if (ch == L'\r' || IS_LOW_SURROGATE(ch)) continue;
       if (ch == L'\n') { ++column; row = 0.0f; continue; }
       row += 1.0f;
     }
@@ -3613,7 +3537,7 @@ void CaptureOverlay::DrawTextCaret(const TextCommand& command) {
     return;
   }
   ComPtr<IDWriteTextFormat> format;
-  if (FAILED(dwriteFactory_->CreateTextFormat(command.style.fontFamily.c_str(), nullptr,
+  if (FAILED(dwriteFactory_->CreateTextFormat(AppTypeface(), nullptr,
       DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
       command.style.size, L"zh-CN", &format))) return;
   format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -3677,7 +3601,7 @@ bool CaptureOverlay::TryPositionTextCaret(POINT point, bool selectWord) {
     bool resolved = false;
     for (UINT32 i = 0; i < live.size(); ++i) {
       const wchar_t ch = live[i];
-      if (ch == L'\r') continue;
+      if (ch == L'\r' || IS_LOW_SURROGATE(ch)) continue;
       if (ch == L'\n') {
         if (column == static_cast<UINT32>(targetColumn)) {
           caret = i;
@@ -3700,7 +3624,7 @@ bool CaptureOverlay::TryPositionTextCaret(POINT point, bool selectWord) {
     anchor = caret;
   } else {
     ComPtr<IDWriteTextFormat> format;
-    if (FAILED(dwriteFactory_->CreateTextFormat(textInputStyle_.fontFamily.c_str(), nullptr,
+    if (FAILED(dwriteFactory_->CreateTextFormat(AppTypeface(), nullptr,
         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
         textInputStyle_.size, L"zh-CN", &format))) return false;
     format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -4117,7 +4041,7 @@ void CaptureOverlay::DrawActionIcon(bool save, const RECT& rect) {
 void CaptureOverlay::DrawPropertyIcon(PropertyAction action, const RECT& rect) {
   ComPtr<ID2D1SolidColorBrush> brush;
   bool enabled = false;
-  if (action == PropertyAction::TextShadow) enabled = ActiveTextStyle()->shadow;
+  if (action == PropertyAction::TextOutline) enabled = ActiveTextStyle()->outline;
   else if (action == PropertyAction::FrameToggle) enabled = config_.frameEnabled;
   else if (action == PropertyAction::FillToggle) {
     const ShapeSetting* shape = ActiveShape();
@@ -4168,7 +4092,8 @@ void CaptureOverlay::DrawPropertyIcon(PropertyAction action, const RECT& rect) {
                 {16.5f, 15.4f}, {12, 16.9f}, {7.5f, 15.4f}}, 1.5f, true);
       pen.Circle(12, 12, 2.6f, 1.5f);
       break;
-    case PropertyAction::MosaicStyle:
+    case PropertyAction::MosaicPixel:
+    case PropertyAction::MosaicBlur:
       // Three pixel cells and a solid cell.
       pen.RoundedRect(5.3f, 5.3f, 10.5f, 10.5f, 1.0f, 1.3f);
       pen.RoundedRect(13.5f, 5.3f, 18.7f, 10.5f, 1.0f, 1.3f);
@@ -4194,7 +4119,8 @@ void CaptureOverlay::DrawPropertyIcon(PropertyAction action, const RECT& rect) {
       pen.Line(8, 12, 16, 12, 1.1f);
       pen.Line(8, 15.3f, 13, 15.3f, 1.1f);
       break;
-    case PropertyAction::TextOrientation:
+    case PropertyAction::TextHorizontal:
+    case PropertyAction::TextVertical:
       // T and a small two-headed rotate cue on the right.
       pen.Line(5.3f, 6.2f, 15.8f, 6.2f, 1.7f);
       pen.Line(10.5f, 6.2f, 10.5f, 17.8f, 1.7f);
@@ -4203,13 +4129,13 @@ void CaptureOverlay::DrawPropertyIcon(PropertyAction action, const RECT& rect) {
       pen.Line(16, 10, 18, 8, 1.3f); pen.Line(18, 8, 20, 10, 1.3f);
       pen.Line(16, 14, 18, 16, 1.3f); pen.Line(18, 16, 20, 14, 1.3f);
       break;
-    case PropertyAction::TextShadow:
-      // Two offset T planes: the rear, dimmer one reads as the cast shadow.
-      pen.Line(8.8f, 9.2f, 18.8f, 9.2f, 1.5f); pen.Line(13.8f, 9.2f, 13.8f, 19.5f, 1.5f);
-      pen.Line(11.2f, 19.5f, 16.4f, 19.5f, 1.1f);
-      pen.Line(5.2f, 5.8f, 15.2f, 5.8f, 1.7f); pen.Line(10.2f, 5.8f, 10.2f, 16.5f, 1.7f);
-      pen.Line(7.8f, 16.5f, 12.6f, 16.5f, 1.2f);
+    case PropertyAction::TextOutline:
+      pen.Line(5, 5, 19, 5); pen.Line(19, 5, 19, 9);
+      pen.Line(19, 9, 14, 9); pen.Line(14, 9, 14, 19);
+      pen.Line(14, 19, 10, 19); pen.Line(10, 19, 10, 9);
+      pen.Line(10, 9, 5, 9); pen.Line(5, 9, 5, 5);
       break;
+    default: break;
   }
 }
 
@@ -4231,7 +4157,8 @@ RECT CaptureOverlay::ToolbarRect() const {
   const LONG width = std::min<LONG>(ToolbarCurrentWidth(), work.right - work.left);
   const LONG reserved = std::min<LONG>(longCaptureMode_ ? kToolbarSelectHeight : kToolbarEditHeight,
                                        work.bottom - work.top);
-  const bool extraRow = tool_ == Tool::Text || tool_ == Tool::Rectangle || tool_ == Tool::Ellipse;
+  const bool extraRow = tool_ == Tool::Text || tool_ == Tool::Rectangle || tool_ == Tool::Ellipse ||
+                        tool_ == Tool::Pen || tool_ == Tool::Arrow;
   const bool compact = tool_ == Tool::Select || (longPreview_ && longPreviewStage_ == LongPreviewStage::Crop);
   const LONG height = std::min<LONG>(reserved, compact ? kToolbarSelectHeight :
                                      extraRow ? kToolbarEditHeight : kToolbarPropertyTop);
@@ -4413,30 +4340,45 @@ void CaptureOverlay::DrawBarUtilityButtons(float alpha) {
   drawGlyph(close, true);
 }
 
-RECT CaptureOverlay::ToolbarMoreColorRect() const {
+bool CaptureOverlay::ThreeSliders() const {
+  return tool_ == Tool::Text || tool_ == Tool::Arrow || tool_ == Tool::Pen;
+}
+
+// Every slider has the same travel within a given toolbar. Tools with three
+// sliders keep the entire first row for them, and modes and colors below.
+CaptureOverlay::PropertyRow CaptureOverlay::PropertyLayout(bool extra) const {
   const RECT toolbar = ToolbarRect();
-  const LONG x = SizeSliderRect().right + kToolbarToolGap;
-  const LONG y = toolbar.top + kToolbarSecondaryTop + (kToolbarSecondaryHeight - kToolbarPresetSize) / 2;
-  return {x, y, x + kToolbarPresetSize, y + kToolbarPresetSize};
+  const LONG top = toolbar.top + (extra ? kToolbarPropertyTop : kToolbarSecondaryTop);
+  const LONG bottom = top + kToolbarSecondaryHeight;
+  const LONG left = toolbar.left + kPropertyInset, right = toolbar.right - kPropertyInset;
+  const LONG middle = IsBurstSession() ? kPropertyMiddleBurst : kPropertyMiddle;
+  const LONG width = (right - left - middle - 2 * kToolbarToolGap) / 2;
+  if (ThreeSliders()) {
+    if (extra) {
+      const LONG split = right - middle;
+      return {{left, top, split - kToolbarToolGap, bottom}, {}, {split, top, right, bottom}};
+    }
+    const LONG center = (left + right - width) / 2;
+    return {{left, top, left + width, bottom}, {center, top, center + width, bottom},
+            {right - width, top, right, bottom}};
+  }
+  return {{left, top, left + width, bottom},
+          {left + width + kToolbarToolGap, top, right - width - kToolbarToolGap, bottom},
+          {right - width, top, right, bottom}};
 }
 
-RECT CaptureOverlay::ToolbarPresetRect(size_t index) const {
-  RECT rect = ToolbarMoreColorRect();
-  OffsetRect(&rect, kSwatchGap + static_cast<int>(index + 1) * kToolbarPresetStep, 0);
-  return rect;
+RECT CaptureOverlay::PaletteCell(size_t index, bool fill) const {
+  const RECT band = ThreeSliders() ? PropertyLayout(true).right : PropertyLayout(fill).middle;
+  const LONG count = static_cast<LONG>(kPresetColors.size()) + (fill ? 2 : 1);
+  const auto edge = [&](size_t i) { return band.left + static_cast<LONG>(i) * (band.right - band.left) / count; };
+  return {edge(index), band.top + 3, edge(index + 1), band.bottom - 3};
 }
 
-RECT CaptureOverlay::ToolbarFillPresetRect(size_t index) const {
-  RECT rect = ToolbarPresetRect(index);
-  OffsetRect(&rect, 0, kToolbarPropertyTop - kToolbarSecondaryTop);
-  return rect;
-}
-
+RECT CaptureOverlay::ToolbarMoreColorRect() const { return PaletteCell(0, false); }
+RECT CaptureOverlay::ToolbarPresetRect(size_t index) const { return PaletteCell(index + 1, false); }
+RECT CaptureOverlay::ToolbarFillPresetRect(size_t index) const { return PaletteCell(index + 2, true); }
 RECT CaptureOverlay::ToolbarFillMoreColorRect() const {
-  if (!HasSizeControl() || (ActiveFillOpacity() <= 0.0f && propertySliderDragging_ != PropertyAction::FillOpacity)) return {};
-  RECT rect = ToolbarMoreColorRect();
-  OffsetRect(&rect, 0, kToolbarPropertyTop - kToolbarSecondaryTop);
-  return rect;
+  return HasSizeControl() && ActiveShape() ? PaletteCell(1, true) : RECT{};
 }
 
 bool CaptureOverlay::HitTestToolbarMoreColor(POINT point) const {
@@ -4453,18 +4395,26 @@ bool CaptureOverlay::HitTestToolbarFillMoreColor(POINT point) const {
 // spend most of their travel on common values without losing the old maxima.
 float CaptureOverlay::SliderRange::ToRatio(float value) const {
   value = std::clamp(value, min, max);
+  if (knee > min) {
+    if (value <= knee) return kneeRatio * (value - min) / (knee - min);
+    return kneeRatio + (1 - kneeRatio) * std::log(value / knee) / std::log(max / knee);
+  }
   return logarithmic ? std::log(value / min) / std::log(max / min) : (value - min) / (max - min);
 }
 
 float CaptureOverlay::SliderRange::FromRatio(float ratio) const {
   ratio = std::clamp(ratio, 0.0f, 1.0f);
+  if (knee > min) {
+    if (ratio <= kneeRatio) return std::round(std::lerp(min, knee, ratio / kneeRatio));
+    return std::round(knee * std::pow(max / knee, (ratio - kneeRatio) / (1 - kneeRatio)));
+  }
   const float value = logarithmic ? min * std::pow(max / min, ratio) : std::lerp(min, max, ratio);
   return max == 1 ? std::round(value * 100) / 100 : std::round(value);
 }
 
 CaptureOverlay::SliderRange CaptureOverlay::RangeFor(PropertyAction action) const {
   if (action == PropertyAction::Size) {
-    if (tool_ == Tool::Text) return {8, 256, true};
+    if (tool_ == Tool::Text) return {8, 256, true, 48, .65f};
     if (tool_ == Tool::MosaicBrush) return {4, 256, true};
     return {1, 128, true};
   }
@@ -4474,22 +4424,22 @@ CaptureOverlay::SliderRange CaptureOverlay::RangeFor(PropertyAction action) cons
                ? SliderRange{1, 64, true} : SliderRange{2, 128, true};
   }
   if (action == PropertyAction::MosaicFeather) return {0, 32, false};
+  if (action == PropertyAction::CornerRadius) return {0, 128, true, 32, .60f};
+  if (action == PropertyAction::OutlineWidth) return {1, 12, false};
   return {0, 1, false};
 }
 
-static RECT SliderTrack(RECT rect) {
-  // Reserve both semantic icons and a fixed-width trailing readout.
-  rect.left += 23;
-  rect.right -= 60;
-  return rect;
+bool CaptureOverlay::SliderDisabled(PropertyAction action) const {
+  return (action == PropertyAction::Curvature && !ActiveArrow().Curved()) ||
+         (action == PropertyAction::OutlineWidth && !ActiveTextStyle()->outline);
 }
 
 bool CaptureOverlay::BeginSlider(POINT point) {
   const auto begin = [&](PropertyAction action, const RECT& bounds) {
-    RECT hit = SliderTrack(bounds);
-    InflateRect(&hit, 7, -3);
+    const RECT hit = slider::HitArea(bounds);
     if (!Contains(bounds, point)) return false;
     if (!Contains(hit, point)) return true;
+    if (SliderDisabled(action)) return true;
     propertySliderDragging_ = action;
     sliderBounds_ = bounds;
     if (!longPreview_) BeginSettingPreview(point);
@@ -4497,7 +4447,7 @@ bool CaptureOverlay::BeginSlider(POINT point) {
     UpdateSlider(point);
     return true;
   };
-  if (HasSizeControl() && begin(PropertyAction::Size, SizeSliderRect())) return true;
+  if (HasSizeControl() && begin(PropertyAction::Size, PropertyLayout(false).left)) return true;
   for (const auto& button : PropertyButtons()) {
     if (button.slider && begin(button.action, button.rect)) return true;
   }
@@ -4505,39 +4455,86 @@ bool CaptureOverlay::BeginSlider(POINT point) {
 }
 
 void CaptureOverlay::UpdateSlider(POINT point) {
-  const RECT track = SliderTrack(sliderBounds_);
-  const float ratio = static_cast<float>(point.x - track.left) / std::max(1L, track.right - track.left);
   const auto action = *propertySliderDragging_;
-  const float value = RangeFor(action).FromRatio(ratio);
+  const float ratio = slider::Ratio(sliderBounds_, point.x);
+  SetSliderValue(action, RangeFor(action).FromRatio(ratio));
+}
+
+void CaptureOverlay::FinishSlider() {
+  if (!propertySliderDragging_) return;
+  propertySliderDragging_.reset();
+  if (!selectedCommand_ && configChanged_) configChanged_();
+}
+
+void CaptureOverlay::SetSliderValue(PropertyAction action, float value) {
   switch (action) {
-    case PropertyAction::Size: SetActiveSize(value); break;
-    case PropertyAction::Opacity: SetActiveOpacity(value); break;
-    case PropertyAction::FillOpacity: SetActiveFillOpacity(value); break;
-    case PropertyAction::MosaicStrength: SetActiveMosaicStrength(value); break;
-    case PropertyAction::MosaicFeather: SetActiveMosaicFeather(value); break;
-    default: break;
+    case PropertyAction::CornerRadius: ActiveShape()->cornerRadius = value; break;
+    case PropertyAction::Curvature: ActiveArrow().curvature = value; break;
+    case PropertyAction::Stabilization: ActiveStabilization() = value; break;
+    case PropertyAction::OutlineWidth: ActiveTextStyle()->outlineWidth = value; break;
+    case PropertyAction::Size: SetActiveSize(value); return;
+    case PropertyAction::Opacity: SetActiveOpacity(value); return;
+    case PropertyAction::FillOpacity: SetActiveFillOpacity(value); return;
+    case PropertyAction::MosaicStrength: SetActiveMosaicStrength(value); return;
+    case PropertyAction::MosaicFeather: SetActiveMosaicFeather(value); return;
+    default: return;
+  }
+  if (!propertySliderDragging_ && !selectedCommand_ && configChanged_) configChanged_();
+  InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+float CaptureOverlay::SliderValue(PropertyAction action) {
+  switch (action) {
+    case PropertyAction::CornerRadius: return ActiveShape()->cornerRadius;
+    case PropertyAction::Curvature: return ActiveArrow().curvature;
+    case PropertyAction::Stabilization: return ActiveStabilization();
+    case PropertyAction::OutlineWidth: return ActiveTextStyle()->outlineWidth;
+    case PropertyAction::Size: return ActiveSize();
+    case PropertyAction::Opacity: return ActiveOpacity();
+    case PropertyAction::FillOpacity: return ActiveFillOpacity();
+    case PropertyAction::MosaicStrength: return ActiveMosaicStrength();
+    case PropertyAction::MosaicFeather: return ActiveMosaicFeather();
+    default: return 0;
   }
 }
 
+bool CaptureOverlay::StepSlider(POINT point, int delta) {
+  if (!editing_ || longCaptureMode_ || !Contains(ToolbarRect(), point)) return false;
+  std::optional<PropertyAction> hit;
+  if (HasSizeControl() && Contains(PropertyLayout(false).left, point)) hit = PropertyAction::Size;
+  for (const auto& button : PropertyButtons())
+    if (button.slider && Contains(button.rect, point)) hit = button.action;
+  if (!hit) return false;
+  if (SliderDisabled(*hit)) return true;
+  if (wheelSlider_ != hit) sliderWheelDelta_ = 0;
+  wheelSlider_ = hit;
+  const int steps = slider::WheelSteps(sliderWheelDelta_, delta);
+  if (steps) {
+    const auto range = RangeFor(*hit);
+    const float scale = range.max == 1 ? 100.f : 1.f;
+    const float value = (std::round(SliderValue(*hit) * scale) + steps) / scale;
+    SetSliderValue(*hit, std::clamp(value, range.min, range.max));
+    if (longPreview_ && ActiveMosaic()) RebuildLongMosaicPixels();
+  }
+  return true;
+}
+
 void CaptureOverlay::DrawSlider(PropertyAction action, const RECT& rect) {
-  const RECT track = SliderTrack(rect);
+  const RECT track = slider::Track(rect);
   const float y = (rect.top + rect.bottom) * .5f;
   const float left = static_cast<float>(track.left);
   const float right = static_cast<float>(track.right);
-  const bool percent = action == PropertyAction::Opacity || action == PropertyAction::FillOpacity;
-  const float value = action == PropertyAction::Size ? ActiveSize()
-                    : action == PropertyAction::Opacity ? ActiveOpacity()
-                    : action == PropertyAction::FillOpacity ? ActiveFillOpacity()
-                    : action == PropertyAction::MosaicStrength ? ActiveMosaicStrength()
-                    : ActiveMosaicFeather();
+  const bool percent = action == PropertyAction::Opacity || action == PropertyAction::FillOpacity ||
+                       action == PropertyAction::Stabilization || action == PropertyAction::Curvature;
+  const bool disabled = SliderDisabled(action);
+  const float value = SliderValue(action);
   const float x = std::lerp(left, right, RangeFor(action).ToRatio(value));
   const bool dragging = propertySliderDragging_ == action;
-  const auto ink = D2D1::ColorF(.85f, .91f, .99f, 1);
-  const auto accent = D2D1::ColorF(.43f, .80f, 1.0f, 1);
+  const auto ink = D2D1::ColorF(.85f, .91f, .99f, disabled ? .45f : 1.f);
+  const auto accent = disabled ? D2D1::ColorF(.36f, .43f, .51f, 1) : D2D1::ColorF(.43f, .80f, 1.0f, 1);
   ComPtr<ID2D1SolidColorBrush> brush;
   if (FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.07f, .10f, .15f, .65f), &brush))) return;
-  const auto row = D2D1::RoundedRect({static_cast<float>(rect.left), y - 14,
-                                      static_cast<float>(rect.right), y + 14}, 7, 7);
+  const auto row = D2D1::RoundedRect(ToD2D(rect), 7, 7);
   renderTarget_->FillRoundedRectangle(row, brush.Get());
   brush->SetColor(D2D1::ColorF(.29f, .35f, .43f, 1));
   renderTarget_->FillRoundedRectangle(D2D1::RoundedRect({left, y - 2, right, y + 2}, 2, 2), brush.Get());
@@ -4545,11 +4542,25 @@ void CaptureOverlay::DrawSlider(PropertyAction action, const RECT& rect) {
   if (x > left) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect({left, y - 2, x, y + 2}, 2, 2), brush.Get());
   if (dragging) renderTarget_->DrawRoundedRectangle(row, brush.Get(), 1);
   brush->SetColor(ink);
-  renderTarget_->FillEllipse({{x, y}, 5.5f, 5.5f}, brush.Get());
+  constexpr float thumb = slider::thumbRadius - .5f;
+  renderTarget_->FillEllipse({{x, y}, thumb, thumb}, brush.Get());
   for (bool high : {false, true}) {
-    const float cx = high ? right + 13 : left - 13;
+    const float cx = high ? right + 11 : left - 11;
     brush->SetColor(high ? accent : ink);
-    if (percent) {
+    if (action == PropertyAction::Curvature || action == PropertyAction::Stabilization) {
+      PointF last{cx - 6, y};
+      for (int i = 1; i <= 12; ++i) {
+        const float wave = action == PropertyAction::Curvature ? (high ? 4.f : 0.f) * std::sin(i * .524f)
+                          : high ? 2.f * std::sin(i * .524f) : (i % 4 == 1 ? -3.f : i % 4 == 3 ? 3.f : 0.f);
+        PointF next{cx - 6 + i, y + wave};
+        renderTarget_->DrawLine({last.x, last.y}, {next.x, next.y}, brush.Get(), 1.5f);
+        last = next;
+      }
+    } else if (action == PropertyAction::CornerRadius) {
+      const float r = high ? 5.f : 0.f;
+      renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect({cx - 5, y - 5, cx + 5, y + 5}, r, r),
+                                           brush.Get(), 1.5f);
+    } else if (action == PropertyAction::Opacity || action == PropertyAction::FillOpacity) {
       const bool fill = action == PropertyAction::FillOpacity;
       const auto box = D2D1::RoundedRect({cx - 5, y - 5, cx + 5, y + 5}, 1.5f, 1.5f);
       const D2D1_ELLIPSE disc{{cx, y}, 5, 5};
@@ -4565,6 +4576,11 @@ void CaptureOverlay::DrawSlider(PropertyAction action, const RECT& rect) {
         renderTarget_->PopAxisAlignedClip();
         brush->SetOpacity(1);
       }
+    } else if (action == PropertyAction::OutlineWidth) {
+      const float w = high ? 2.6f : 1.f;
+      renderTarget_->DrawLine({cx - 5,y + 5}, {cx,y - 5}, brush.Get(), w);
+      renderTarget_->DrawLine({cx,y - 5}, {cx + 5,y + 5}, brush.Get(), w);
+      renderTarget_->DrawLine({cx - 3,y + 1}, {cx + 3,y + 1}, brush.Get(), w);
     } else if (action == PropertyAction::Size && tool_ == Tool::Text) {
       DrawText(L"A", {cx - 9, y - 12, cx + 9, y + 12}, high ? 17.0f : 11.0f,
                high ? accent : ink, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_FONT_WEIGHT_SEMI_BOLD);
@@ -4588,8 +4604,8 @@ void CaptureOverlay::DrawSlider(PropertyAction action, const RECT& rect) {
     }
   }
   const auto label = std::to_wstring(std::lround(value * (percent ? 100 : 1))) + (percent ? L"%" : L"");
-  DrawText(label, {right + 23, y - 12, static_cast<float>(rect.right - 6), y + 12},
-           12, ink, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_FONT_WEIGHT_MEDIUM);
+  DrawText(label, ToD2D(slider::ValueRect(rect)),
+           11, ink, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_FONT_WEIGHT_MEDIUM);
 }
 
 void CaptureOverlay::DrawToolbar() {
@@ -4650,16 +4666,17 @@ void CaptureOverlay::DrawToolbar() {
         if (square) renderTarget_->DrawRoundedRectangle(box(r), brush, weight);
         else renderTarget_->DrawEllipse({{x,y}, r,r}, brush, weight);
       };
-      if (hollow) ring(color, 5.75f, 2.8f);
-      else if (square) renderTarget_->FillRoundedRectangle(box(7), color);
-      else renderTarget_->FillEllipse({{x,y}, 7,7}, color);
+      const float r = std::min(7.f, (rect.right - rect.left) * .5f - 3.f);
+      if (hollow) ring(color, r - 1.25f, 2.5f);
+      else if (square) renderTarget_->FillRoundedRectangle(box(r), color);
+      else renderTarget_->FillEllipse({{x,y}, r,r}, color);
       if (dark) {
         outline->SetOpacity(.45f);
-        ring(outline.Get(), 7.25f, 1);
-        if (hollow) ring(outline.Get(), 4.25f, 1);
+        ring(outline.Get(), r + .25f, 1);
+        if (hollow) ring(outline.Get(), r - 2.75f, 1);
         outline->SetOpacity(1);
       }
-      if (selected) ring(outline.Get(), 9, 1.4f);
+      if (selected && (!fill || ActiveFillOpacity() > 0)) ring(outline.Get(), r + 2, 1.25f);
     };
     bool presetSelected = false;
     for (size_t i = 0; i < kPresetColors.size(); ++i) {
@@ -4753,13 +4770,61 @@ void CaptureOverlay::DrawToolbar() {
   }
 
   if (HasSizeControl()) {
-    DrawSlider(PropertyAction::Size, SizeSliderRect());
+    DrawSlider(PropertyAction::Size, PropertyLayout(false).left);
     if (const auto* color = ActiveColor()) drawPalette(*color, false);
+    const auto row = PropertyLayout(true);
+    const float y = (row.left.top + row.left.bottom) * .5f;
+    const auto ink = D2D1::ColorF(.80f, .86f, .94f, 1);
+    const auto caption = [&](const RECT& cell, std::wstring_view label) {
+      DrawText(label, ToD2D(cell), 12, ink, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_FONT_WEIGHT_MEDIUM);
+    };
+    if (tool_ == Tool::Pen) {
+      RECT title = row.left;
+      title.right = title.left + 72;
+      caption(title, L"画笔防抖");
+      PenCommand sample{{}, *ActiveStroke(), {}, ActiveStabilization()};
+      sample.style.width = std::clamp(sample.style.width * .55f, 1.5f, 6.f);
+      sample.style.opacity = std::max(.4f, sample.style.opacity);
+      for (int i = 0; i <= 60; ++i) {
+        const float x = std::lerp(title.right + 8.f, row.left.right - 8.f, i / 60.f);
+        sample.points.push_back({x, y + std::sin(i * .21f) * 6 + std::sin(i * 2.1f) * 2.5f});
+      }
+      DrawPen(renderTarget_.Get(), d2dFactory_.Get(), sample);
+    } else if (tool_ == Tool::Ellipse) {
+      caption(row.left, L"椭圆填充");
+    }
   }
 
   for (const PropertyButton& button : PropertyButtons()) {
+    if (button.action == PropertyAction::FillToggle) {
+      const auto& cell = button.rect;
+      const float x = (cell.left + cell.right) * .5f, y = (cell.top + cell.bottom) * .5f;
+      tileFill->SetColor(ActiveFillOpacity() > 0 ? D2D1::ColorF(.62f, .68f, .76f, 1)
+                                                : D2D1::ColorF(.43f, .80f, 1, 1));
+      renderTarget_->DrawEllipse({{x, y}, 6, 6}, tileFill.Get(), 1.4f);
+      renderTarget_->DrawLine({x - 4, y + 4}, {x + 4, y - 4}, tileFill.Get(), 1.5f);
+      continue;
+    }
     if (button.action == PropertyAction::FillColor) {
       if (const auto* shape = ActiveShape()) drawPalette(shape->fill, true);
+      continue;
+    }
+    if (const auto kind = ArrowChoice(button.action)) {
+      const auto rect = button.rect;
+      if (*kind == ArrowKind::Filled) {
+        RECT group = PropertyLayout(true).left;
+        drawFlatTile(group, D2D1::ColorF(.07f, .10f, .15f, .85f), 14);
+      }
+      const bool active = ActiveArrow().kind == *kind;
+      RECT tile = rect;
+      InflateRect(&tile, -2, -2);
+      if (active) drawFlatTile(tile, D2D1::ColorF(.12f, .55f, .95f, .98f), 12);
+      const float y = (rect.top + rect.bottom) * .5f;
+      const float cx = (rect.left + rect.right) * .5f;
+      ShapeCommand icon{ShapeKind::Arrow, {cx - 17.f, y}, {cx + 17.f, y}};
+      icon.style.stroke = {{active ? 0xFFFFFFFFu : 0xC4D3E8FFu}, 1.65f, 1};
+      icon.arrow = {*kind, .85f};
+      DrawShape(renderTarget_.Get(), d2dFactory_.Get(), icon);
       continue;
     }
     if (button.slider) {
@@ -4767,12 +4832,26 @@ void CaptureOverlay::DrawToolbar() {
       continue;
     }
     bool enabled = false;
-    if (button.action == PropertyAction::MosaicStyle)
-      enabled = (ActiveMosaic() ? ActiveMosaic()->style : config_.mosaicStyle) == MosaicStyle::Blur;
-    else if (button.action == PropertyAction::TextOrientation)
-      enabled = ActiveTextStyle()->vertical;
-    else if (button.action == PropertyAction::TextShadow)
-      enabled = ActiveTextStyle()->shadow;
+    const bool mosaic = button.action == PropertyAction::MosaicPixel || button.action == PropertyAction::MosaicBlur;
+    const bool direction = button.action == PropertyAction::TextHorizontal || button.action == PropertyAction::TextVertical;
+    if (mosaic || direction) {
+      const bool second = mosaic ? button.action == PropertyAction::MosaicBlur
+                                 : button.action == PropertyAction::TextVertical;
+      const bool active = mosaic ? (ActiveMosaic() ? ActiveMosaic()->style : config_.mosaicStyle) == MosaicStyle::Blur
+                                 : ActiveTextStyle()->vertical;
+      if (!second) {
+        RECT group = mosaic ? PropertyLayout(false).middle : PropertyLayout(true).left;
+        if (direction) group.right = group.left + 2 * (group.right - group.left) / 3;
+        drawFlatTile(group, D2D1::ColorF(.07f, .10f, .15f, .85f), 14);
+      }
+      RECT cell = button.rect;
+      InflateRect(&cell, -2, -2);
+      if (active == second) drawFlatTile(cell, D2D1::ColorF(.12f, .55f, .95f, .98f), 12);
+      DrawText(button.label, ToD2D(cell), 12, D2D1::ColorF(.92f, .96f, 1, 1));
+      continue;
+    }
+    if (button.action == PropertyAction::TextOutline)
+      enabled = ActiveTextStyle()->outline;
     else if (button.action == PropertyAction::FrameToggle)
       enabled = config_.frameEnabled;
     else if (button.action == PropertyAction::FillToggle) {
@@ -6253,7 +6332,7 @@ void CaptureOverlay::DrawLongCommandsTransformed(D2D1_POINT_2F origin, float sca
   const auto placeholderCommand = [&] {
     TextSetting style = textInputStyle_;
     style.opacity *= 0.35f;
-    style.shadow = false;
+    style.outline = false;
     return TextCommand{textOrigin_, std::wstring(kTextPlaceholder), style};
   };
 
@@ -6296,84 +6375,13 @@ void CaptureOverlay::DrawLongCommandsTransformed(D2D1_POINT_2F origin, float sca
   };
   for (size_t commandIndex = 0; commandIndex < commands.size(); ++commandIndex) {
     const EditCommand& command = commands[commandIndex];
-    if (const auto* pen = std::get_if<PenCommand>(&command)) {
-      if (pen->points.empty()) continue;
-      ComPtr<ID2D1SolidColorBrush> brush;
-      renderTarget_->CreateSolidColorBrush(
-          ColorFromSetting(pen->style.color, pen->style.opacity), &brush);
-      if (pen->widthScales.empty()) {
-        // Uniform-width fallback (legacy strokes without velocity samples).
-        const float penWidth = visibleWidth(pen->style.width);
-        if (pen->points.size() == 1) {
-          renderTarget_->FillEllipse(
-              {D2D1::Point2F(pen->points.front().x, pen->points.front().y),
-               penWidth * 0.5f, penWidth * 0.5f}, brush.Get());
-          continue;
-        }
-        ComPtr<ID2D1PathGeometry> geometry;
-        if (!d2dFactory_ || FAILED(d2dFactory_->CreatePathGeometry(&geometry))) continue;
-        ComPtr<ID2D1GeometrySink> sink;
-        if (FAILED(geometry->Open(&sink))) continue;
-        sink->BeginFigure({pen->points.front().x, pen->points.front().y},
-                          D2D1_FIGURE_BEGIN_HOLLOW);
-        for (size_t i = 1; i < pen->points.size(); ++i) {
-          sink->AddLine({pen->points[i].x, pen->points[i].y});
-        }
-        sink->EndFigure(D2D1_FIGURE_END_OPEN);
-        sink->Close();
-        renderTarget_->DrawGeometry(geometry.Get(), brush.Get(), penWidth, rounded.Get());
-        continue;
-      }
-      // Pressure path: per-point widths, identical to the normal edit bar.
-      const auto center = [&](size_t index) {
-        return D2D1::Point2F(pen->points[index].x, pen->points[index].y);
-      };
-      const auto dot = [&](size_t index) {
-        const float radius = visibleWidth(PenPointWidth(*pen, index)) * 0.5f;
-        renderTarget_->FillEllipse({center(index), radius, radius}, brush.Get());
-      };
-      dot(0);
-      for (size_t index = 1; index < pen->points.size(); ++index) {
-        const float width = visibleWidth(
-            (PenPointWidth(*pen, index - 1) + PenPointWidth(*pen, index)) * 0.5f);
-        renderTarget_->DrawLine(center(index - 1), center(index), brush.Get(), width,
-                                rounded.Get());
-        dot(index);
-      }
-    } else if (const auto* shape = std::get_if<ShapeCommand>(&command)) {
-      const RectF rect = NormalizeRect(shape->start, shape->end);
-      const D2D1_RECT_F bounds = D2D1::RectF(rect.left, rect.top, rect.right, rect.bottom);
-      const float strokeWidth = visibleWidth(shape->style.stroke.width);
-      ComPtr<ID2D1SolidColorBrush> stroke, fill;
-      renderTarget_->CreateSolidColorBrush(
-          ColorFromSetting(shape->style.stroke.color, shape->style.stroke.opacity), &stroke);
-      if (shape->style.fillOpacity > 0.0f) {
-        renderTarget_->CreateSolidColorBrush(
-            ColorFromSetting(shape->style.fill, shape->style.fillOpacity), &fill);
-      }
-      if (shape->kind == ShapeKind::Rectangle) {
-        if (fill) renderTarget_->FillRectangle(bounds, fill.Get());
-        renderTarget_->DrawRectangle(bounds, stroke.Get(), strokeWidth);
-      } else if (shape->kind == ShapeKind::Ellipse) {
-        const D2D1_ELLIPSE ellipse{{(bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2},
-                                   (bounds.right - bounds.left) / 2, (bounds.bottom - bounds.top) / 2};
-        if (fill) renderTarget_->FillEllipse(ellipse, fill.Get());
-        renderTarget_->DrawEllipse(ellipse, stroke.Get(), strokeWidth);
-      } else if (shape->kind == ShapeKind::Line) {
-        renderTarget_->DrawLine({shape->start.x, shape->start.y},
-                                {shape->end.x, shape->end.y}, stroke.Get(),
-                                strokeWidth);
-      } else {
-        DrawArrow(renderTarget_.Get(), d2dFactory_.Get(),
-                  {shape->start.x, shape->start.y}, {shape->end.x, shape->end.y},
-                  ColorFromSetting(shape->style.stroke.color, shape->style.stroke.opacity),
-                  strokeWidth);
-      }
-    } else if (const auto* text = std::get_if<TextCommand>(&command)) {
-      const bool editingText = textEdit_ && editingTextIndex && *editingTextIndex == commandIndex;
-      if (editingText) DrawTextEditBackdrop(*text);
-      DrawTextCommand(*text);
-      if (editingText) DrawTextCaret(*text);
+    if (!std::holds_alternative<MosaicCommand>(command)) {
+      const auto* text = std::get_if<TextCommand>(&command);
+      const bool editing = text && textEdit_ && editingTextIndex == commandIndex;
+      if (editing) DrawTextEditBackdrop(*text);
+      annotationLayer_.Draw(renderTarget_.Get(), d2dFactory_.Get(), dwriteFactory_.Get(), command,
+                            0, 0, visibleWidth(0));
+      if (editing) DrawTextCaret(*text);
     } else if (const auto* mosaic = std::get_if<MosaicCommand>(&command)) {
       // In-flight mosaic only: committed mosaics are baked into the pixels.
       const float mosaicWidth = visibleWidth(mosaic->brushSize);
@@ -6864,7 +6872,7 @@ void CaptureOverlay::UpdateTooltip(POINT point) {
     tooltipVisible_ = true; return;
   }
   if (HitUtilityClose(point)) { tooltipText_ = L"退出截图"; tooltipVisible_ = true; return; }
-  if (HasSizeControl() && Contains(SizeSliderRect(), point)) {
+  if (HasSizeControl() && Contains(PropertyLayout(false).left, point)) {
     tooltipText_ = tool_ == Tool::MosaicBrush ? L"画笔直径（像素）" : tool_ == Tool::Text ? L"字号（像素）" : L"线宽（像素）";
     tooltipVisible_ = true; return;
   }
@@ -6877,17 +6885,30 @@ void CaptureOverlay::UpdateTooltip(POINT point) {
   if (HitTestToolbarFillMoreColor(point)) { tooltipText_ = L"自定义填充色"; tooltipVisible_ = true; return; }
   if (const auto property = HitTestProperty(point)) {
     switch (*property) {
-      case PropertyAction::Size: tooltipText_ = L"尺寸"; break;
+      case PropertyAction::Size: return;
       case PropertyAction::Color: tooltipText_ = L"更多颜色"; break;
       case PropertyAction::Opacity: tooltipText_ = L"透明度"; break;
-      case PropertyAction::FillToggle: tooltipText_ = L"填充开关"; break;
+      case PropertyAction::FillToggle: tooltipText_ = ActiveFillOpacity() > 0 ? L"关闭填充" : L"开启填充"; break;
       case PropertyAction::FillColor: tooltipText_ = L"填充颜色"; break;
       case PropertyAction::FillOpacity: tooltipText_ = L"填充透明度"; break;
-      case PropertyAction::MosaicStyle: tooltipText_ = L"马赛克模式"; break;
+      case PropertyAction::MosaicPixel: tooltipText_ = L"像素化"; break;
+      case PropertyAction::MosaicBlur: tooltipText_ = L"模糊"; break;
       case PropertyAction::MosaicStrength: tooltipText_ = L"马赛克强度"; break;
       case PropertyAction::MosaicFeather: tooltipText_ = L"边缘羽化"; break;
-      case PropertyAction::TextOrientation: tooltipText_ = L"文字方向"; break;
-      case PropertyAction::TextShadow: tooltipText_ = L"文字阴影开关"; break;
+      case PropertyAction::TextHorizontal: tooltipText_ = L"横排文字"; break;
+      case PropertyAction::TextVertical: tooltipText_ = L"竖排文字"; break;
+      case PropertyAction::ArrowFilled: tooltipText_ = L"实心直箭头"; break;
+      case PropertyAction::ArrowOpen: tooltipText_ = L"开口直箭头"; break;
+      case PropertyAction::ArrowDashed: tooltipText_ = L"空心虚线箭头"; break;
+      case PropertyAction::ArrowCurve: tooltipText_ = L"开口曲线箭头"; break;
+      case PropertyAction::ArrowDashedCurve: tooltipText_ = L"空心虚线曲箭头"; break;
+      case PropertyAction::Curvature: tooltipText_ = ActiveArrow().Curved() ? L"曲率" : L"选用曲线箭头后可调节曲率"; break;
+      case PropertyAction::CornerRadius: tooltipText_ = L"圆角半径（像素）"; break;
+      case PropertyAction::Stabilization: tooltipText_ = L"画笔防抖，0% 保留原始轨迹"; break;
+      case PropertyAction::OutlineWidth:
+        tooltipText_ = ActiveTextStyle()->outline ? L"描边宽度（像素）" : L"开启描边后可调节宽度";
+        break;
+      case PropertyAction::TextOutline: tooltipText_ = L"文字描边开关"; break;
       case PropertyAction::FrameToggle: tooltipText_ = L"截图外框阴影开关"; break;
       default: break;
     }
@@ -6923,15 +6944,7 @@ void CaptureOverlay::DrawText(std::wstring_view text, const D2D1_RECT_F& rect, f
                               D2D1_COLOR_F color, DWRITE_TEXT_ALIGNMENT alignment,
                               DWRITE_FONT_WEIGHT weight) {
   ComPtr<IDWriteTextFormat> format;
-  static const wchar_t* const uiFamily = [this]() {
-    ComPtr<IDWriteFontCollection> fonts;
-    UINT32 index = 0;
-    BOOL found = FALSE;
-    if (SUCCEEDED(dwriteFactory_->GetSystemFontCollection(&fonts)) &&
-        SUCCEEDED(fonts->FindFamilyName(L"MiSans", &index, &found)) && found) return L"MiSans";
-    return L"Microsoft YaHei UI";
-  }();
-  if (FAILED(dwriteFactory_->CreateTextFormat(uiFamily, nullptr, weight,
+  if (FAILED(dwriteFactory_->CreateTextFormat(AppTypeface(), nullptr, weight,
       DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &format))) return;
   format->SetTextAlignment(alignment); format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -6947,44 +6960,47 @@ std::optional<Tool> CaptureOverlay::HitTestTool(POINT point) const {
 }
 
 std::vector<CaptureOverlay::PropertyButton> CaptureOverlay::PropertyButtons() const {
-  const RECT toolbar = ToolbarRect();
   std::vector<PropertyButton> result;
   if (tool_ == Tool::Select || (longPreview_ && longPreviewStage_ == LongPreviewStage::Crop)) return result;
-  const LONG mainY = toolbar.top + kToolbarSecondaryTop;
-  const LONG extraY = toolbar.top + kToolbarPropertyTop;
-  const LONG palette = ToolbarMoreColorRect().left;
-  const LONG paletteEnd = palette + kSwatchGap +
-      static_cast<LONG>(kPresetColors.size() + 1) * kToolbarPresetStep;
-  const auto row = [](LONG left, LONG right, LONG top) {
-    return RECT{left, top, right, top + kToolbarSecondaryHeight};
-  };
-  const auto opacity = [&](PropertyAction action, LONG top) {
-    result.push_back({action, row(paletteEnd + kToolbarToolGap, toolbar.right - 8, top), L"", false, true});
-  };
-  const auto toggle = [&](PropertyAction action, LONG x, LONG top, const wchar_t* label) {
-    result.push_back({action, row(x, x + kToolbarPillWidth, top), label, true});
+  const auto main = PropertyLayout(false), extra = PropertyLayout(true);
+  const auto slider = [&](PropertyAction action, RECT rect) {
+    result.push_back({action, rect, L"", false, true});
   };
   if (tool_ == Tool::MosaicBrush || tool_ == Tool::MosaicRectangle) {
-    const MosaicStyle style = ActiveMosaic() ? ActiveMosaic()->style : config_.mosaicStyle;
-    if (tool_ == Tool::MosaicRectangle)
-      result.push_back({PropertyAction::MosaicFeather, SizeSliderRect(), L"", false, true});
-    result.push_back({PropertyAction::MosaicStrength, row(palette, paletteEnd, mainY), L"", false, true});
-    toggle(PropertyAction::MosaicStyle, paletteEnd + kToolbarToolGap, mainY, style == MosaicStyle::Pixel ? L"像素" : L"模糊");
+    if (tool_ == Tool::MosaicRectangle) slider(PropertyAction::MosaicFeather, main.left);
+    slider(PropertyAction::MosaicStrength, main.right);
+    auto pixel = main.middle, blur = main.middle;
+    pixel.right = blur.left = (pixel.left + pixel.right) / 2;
+    result.push_back({PropertyAction::MosaicPixel, pixel, L"像素化"});
+    result.push_back({PropertyAction::MosaicBlur, blur, L"模糊"});
     return result;
   }
-  opacity(PropertyAction::Opacity, mainY);
-  if (tool_ == Tool::Text) {
-    toggle(PropertyAction::TextOrientation, toolbar.left + 8, extraY,
-           ActiveTextStyle()->vertical ? L"竖排" : L"横排");
-    toggle(PropertyAction::TextShadow, toolbar.left + 8 + kToolbarPillWidth + kToolbarPropertyGap,
-           extraY, ActiveTextStyle()->shadow ? L"阴影开" : L"阴影关");
-  } else if (const auto* shape = ActiveShape()) {
-    const bool filling = shape->fillOpacity > 0 || propertySliderDragging_ == PropertyAction::FillOpacity;
-    toggle(PropertyAction::FillToggle, toolbar.left + 8, extraY, filling ? L"填充开" : L"填充关");
-    if (filling) {
-      result.push_back({PropertyAction::FillColor, row(palette, paletteEnd, extraY), L"填充颜色"});
-      opacity(PropertyAction::FillOpacity, extraY);
-    }
+  slider(PropertyAction::Opacity, main.right);
+  const auto part = [&](LONG index, LONG count) {
+    const auto& band = extra.left;
+    const auto edge = [&](LONG i) { return band.left + i * (band.right - band.left) / count; };
+    return RECT{edge(index), band.top, edge(index + 1), band.bottom};
+  };
+  if (tool_ == Tool::Arrow) {
+    LONG index = 0;
+    for (auto action : {PropertyAction::ArrowFilled, PropertyAction::ArrowOpen, PropertyAction::ArrowDashed,
+                        PropertyAction::ArrowCurve, PropertyAction::ArrowDashedCurve})
+      result.push_back({action, part(index++, 5), L""});
+    slider(PropertyAction::Curvature, main.middle);
+  } else if (tool_ == Tool::Pen) {
+    slider(PropertyAction::Stabilization, main.middle);
+  } else if (tool_ == Tool::Text) {
+    slider(PropertyAction::OutlineWidth, main.middle);
+    auto outline = part(2, 3);
+    outline.left += kToolbarToolGap;
+    result.push_back({PropertyAction::TextHorizontal, part(0, 3), L"横排"});
+    result.push_back({PropertyAction::TextVertical, part(1, 3), L"竖排"});
+    result.push_back({PropertyAction::TextOutline, outline, L"文字描边", true});
+  } else if (ActiveShape()) {
+    if (tool_ == Tool::Rectangle) slider(PropertyAction::CornerRadius, extra.left);
+    result.push_back({PropertyAction::FillToggle, PaletteCell(0, true), L""});
+    result.push_back({PropertyAction::FillColor, extra.middle, L"填充颜色"});
+    slider(PropertyAction::FillOpacity, extra.right);
   }
   return result;
 }
@@ -6992,13 +7008,32 @@ std::vector<CaptureOverlay::PropertyButton> CaptureOverlay::PropertyButtons() co
 std::optional<CaptureOverlay::PropertyAction> CaptureOverlay::HitTestProperty(POINT point) const {
   for (const PropertyButton& button : PropertyButtons()) {
     if (button.action == PropertyAction::FillColor) continue;
-    if (Contains(button.rect, point)) return button.action;
+    if (!Contains(button.rect, point)) continue;
+    return button.action;
   }
   return std::nullopt;
 }
 
-void CaptureOverlay::ActivateProperty(PropertyAction action) {
+std::optional<ArrowKind> CaptureOverlay::ArrowChoice(PropertyAction action) {
   switch (action) {
+    case PropertyAction::ArrowFilled: return ArrowKind::Filled;
+    case PropertyAction::ArrowOpen: return ArrowKind::Open;
+    case PropertyAction::ArrowDashed: return ArrowKind::Dashed;
+    case PropertyAction::ArrowCurve: return ArrowKind::Curve;
+    case PropertyAction::ArrowDashedCurve: return ArrowKind::DashedCurve;
+    default: return std::nullopt;
+  }
+}
+
+void CaptureOverlay::ActivateProperty(PropertyAction action) {
+  if (const auto kind = ArrowChoice(action)) {
+    ActiveArrow().kind = *kind;
+    if (!selectedCommand_ && configChanged_) configChanged_();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    return;
+  }
+  switch (action) {
+    default: break;
     case PropertyAction::Size: break;
     case PropertyAction::Color: ChooseActiveColor(); break;
     case PropertyAction::Opacity: CycleActiveOpacity(); break;
@@ -7012,15 +7047,18 @@ void CaptureOverlay::ActivateProperty(PropertyAction action) {
       }
       break;
     }
-    case PropertyAction::MosaicStyle:
+    case PropertyAction::MosaicPixel:
+    case PropertyAction::MosaicBlur: {
+      const auto mode = action == PropertyAction::MosaicPixel ? MosaicStyle::Pixel : MosaicStyle::Blur;
       if (MosaicCommand* mosaic = ActiveMosaic()) {
-        mosaic->style = mosaic->style == MosaicStyle::Pixel ? MosaicStyle::Blur : MosaicStyle::Pixel;
+        mosaic->style = mode;
         if (longPreview_) RebuildLongMosaicPixels();
       } else {
-        config_.mosaicStyle = config_.mosaicStyle == MosaicStyle::Pixel ? MosaicStyle::Blur : MosaicStyle::Pixel;
+        config_.mosaicStyle = mode;
+        if (configChanged_) configChanged_();
       }
-      if (configChanged_) configChanged_();
       break;
+    }
     case PropertyAction::MosaicStrength:
     case PropertyAction::MosaicFeather:
       break;
@@ -7028,12 +7066,13 @@ void CaptureOverlay::ActivateProperty(PropertyAction action) {
       config_.frameEnabled = !config_.frameEnabled;
       if (configChanged_) configChanged_();
       break;
-    case PropertyAction::TextOrientation:
-      ActiveTextStyle()->vertical = !ActiveTextStyle()->vertical;
+    case PropertyAction::TextHorizontal:
+    case PropertyAction::TextVertical:
+      ActiveTextStyle()->vertical = action == PropertyAction::TextVertical;
       if (configChanged_) configChanged_();
       break;
-    case PropertyAction::TextShadow:
-      ActiveTextStyle()->shadow = !ActiveTextStyle()->shadow;
+    case PropertyAction::TextOutline:
+      ActiveTextStyle()->outline = !ActiveTextStyle()->outline;
       if (configChanged_) configChanged_();
       break;
   }
@@ -7112,6 +7151,25 @@ const MosaicCommand* CaptureOverlay::ActiveMosaic() const {
   return nullptr;
 }
 
+ArrowOptions& CaptureOverlay::ActiveArrow() {
+  return const_cast<ArrowOptions&>(std::as_const(*this).ActiveArrow());
+}
+
+const ArrowOptions& CaptureOverlay::ActiveArrow() const {
+  if (selectedCommand_) {
+    if (auto* shape = std::get_if<ShapeCommand>(document_.At(*selectedCommand_));
+        shape && shape->kind == ShapeKind::Arrow) return shape->arrow;
+  }
+  return config_.arrowOptions;
+}
+
+float& CaptureOverlay::ActiveStabilization() {
+  if (selectedCommand_) {
+    if (auto* pen = std::get_if<PenCommand>(document_.At(*selectedCommand_))) return pen->stabilization;
+  }
+  return config_.penStabilization;
+}
+
 StrokeSetting* CaptureOverlay::ActiveStroke() {
   if (selectedCommand_) {
     if (EditCommand* command = document_.At(*selectedCommand_)) {
@@ -7160,7 +7218,10 @@ void CaptureOverlay::ChooseActiveColor() {
 
 void CaptureOverlay::ChooseFillColor() {
   ShapeSetting* shape = ActiveShape();
-  if (shape && ChooseColorFor(hwnd_, shape->fill) && configChanged_) configChanged_();
+  if (shape && ChooseColorFor(hwnd_, shape->fill)) {
+    if (shape->fillOpacity <= 0) shape->fillOpacity = .5f;
+    if (configChanged_) configChanged_();
+  }
 }
 
 void CaptureOverlay::CycleFillOpacity() {
@@ -7190,7 +7251,7 @@ void CaptureOverlay::SetActiveSize(float size) {
     config_.mosaicBrushSize = std::clamp(size, 4.0f, 256.0f);
   else if (StrokeSetting* stroke = ActiveStroke()) stroke->width = std::clamp(size, 1.0f, 128.0f);
   else return;
-  if (configChanged_) configChanged_();
+  if (!propertySliderDragging_ && !selectedCommand_ && configChanged_) configChanged_();
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -7211,7 +7272,7 @@ void CaptureOverlay::SetActiveOpacity(float opacity) {
   if (tool_ == Tool::Text) ActiveTextStyle()->opacity = opacity;
   else if (StrokeSetting* stroke = ActiveStroke()) stroke->opacity = opacity;
   else return;
-  if (configChanged_) configChanged_();
+  if (!propertySliderDragging_ && !selectedCommand_ && configChanged_) configChanged_();
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -7224,7 +7285,8 @@ void CaptureOverlay::SetActiveFillOpacity(float opacity) {
   ShapeSetting* shape = ActiveShape();
   if (!shape) return;
   shape->fillOpacity = std::clamp(opacity, 0.0f, 1.0f);
-  if (configChanged_) configChanged_();
+  if (shape->fillOpacity > 0) shape->fill.rgba |= 0xFFu;
+  if (!propertySliderDragging_ && !selectedCommand_ && configChanged_) configChanged_();
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -7243,7 +7305,7 @@ void CaptureOverlay::SetActiveMosaicStrength(float value) {
     else mosaic->blurRadius = std::clamp(value, 1.0f, 64.0f);
   } else if (style == MosaicStyle::Pixel) config_.mosaicPixelSize = std::clamp(static_cast<int>(std::lround(value)), 2, 128);
   else config_.mosaicBlurRadius = std::clamp(value, 1.0f, 64.0f);
-  if (configChanged_) configChanged_();
+  if (!propertySliderDragging_ && !selectedCommand_ && configChanged_) configChanged_();
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -7268,21 +7330,13 @@ void CaptureOverlay::SetActiveMosaicFeather(float value) {
   } else {
     config_.mosaicFeather = value;
   }
-  if (configChanged_) configChanged_();
+  if (!propertySliderDragging_ && !selectedCommand_ && configChanged_) configChanged_();
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 bool CaptureOverlay::HasSizeControl() const {
   return tool_ != Tool::Select && tool_ != Tool::MosaicRectangle &&
          !(longPreview_ && longPreviewStage_ == LongPreviewStage::Crop);
-}
-
-RECT CaptureOverlay::SizeSliderRect() const {
-  const RECT toolbar = ToolbarRect();
-  const LONG top = toolbar.top + kToolbarSecondaryTop;
-  const LONG paletteWidth = kSwatchGap + static_cast<LONG>(kPresetColors.size() + 1) * kToolbarPresetStep;
-  const LONG width = (toolbar.right - toolbar.left - 16 - paletteWidth - 2 * kToolbarToolGap) / 2;
-  return {toolbar.left + 8, top, toolbar.left + 8 + width, top + kToolbarSecondaryHeight};
 }
 
 std::optional<size_t> CaptureOverlay::HitTestColorPreset(POINT point) const {
@@ -7294,7 +7348,7 @@ std::optional<size_t> CaptureOverlay::HitTestColorPreset(POINT point) const {
 }
 
 std::optional<size_t> CaptureOverlay::HitTestFillColorPreset(POINT point) const {
-  if (!HasSizeControl() || ActiveFillOpacity() <= 0.0f) return std::nullopt;
+  if (!HasSizeControl() || !ActiveShape()) return std::nullopt;
   for (size_t i = 0; i < kPresetColors.size(); ++i) {
     if (Contains(ToolbarFillPresetRect(i), point)) return i;
   }
@@ -7313,6 +7367,7 @@ void CaptureOverlay::SetActiveFillPresetColor(size_t index) {
   ShapeSetting* shape = ActiveShape();
   if (!shape || index >= kPresetColors.size()) return;
   shape->fill.rgba = kPresetColors[index];
+  if (shape->fillOpacity <= 0) shape->fillOpacity = .5f;
   if (configChanged_) configChanged_();
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -7375,8 +7430,8 @@ void CaptureOverlay::ShowEditorContextMenu(POINT point) {
     AppendMenuW(orientation, MF_STRING | (vertical ? MF_CHECKED : 0),
                 kContextTextVertical, L"竖排");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(orientation), L"文字方向");
-    AppendMenuW(menu, MF_STRING | (ActiveTextStyle()->shadow ? MF_CHECKED : 0),
-                kContextTextShadow, L"文字阴影");
+    AppendMenuW(menu, MF_STRING | (ActiveTextStyle()->outline ? MF_CHECKED : 0),
+                kContextTextOutline, L"文字描边");
   }
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING | (document_.CanUndo() ? 0 : MF_GRAYED), kContextUndo, L"撤销\tCtrl+Z");
@@ -7418,8 +7473,8 @@ void CaptureOverlay::ShowEditorContextMenu(POINT point) {
   } else if (command == kContextTextHorizontal || command == kContextTextVertical) {
     ActiveTextStyle()->vertical = command == kContextTextVertical;
     if (configChanged_) configChanged_();
-  } else if (command == kContextTextShadow) {
-    ActiveTextStyle()->shadow = !ActiveTextStyle()->shadow;
+  } else if (command == kContextTextOutline) {
+    ActiveTextStyle()->outline = !ActiveTextStyle()->outline;
     if (configChanged_) configChanged_();
   } else if (command == kContextUndo) document_.Undo();
   else if (command == kContextRedo) document_.Redo();
@@ -7490,7 +7545,7 @@ void CaptureOverlay::BeginTextInput(POINT point, std::optional<size_t> existingC
   font.lfHeight = -std::max(8L, static_cast<LONG>(std::lround(textInputStyle_.size)));
   font.lfWeight = FW_NORMAL;
   font.lfQuality = CLEARTYPE_QUALITY;
-  wcsncpy_s(font.lfFaceName, textInputStyle_.fontFamily.c_str(), _TRUNCATE);
+  wcsncpy_s(font.lfFaceName, AppTypeface(), _TRUNCATE);
   textEditFont_ = CreateFontIndirectW(&font);
   SendMessageW(textEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(textEditFont_), TRUE);
   SendMessageW(textEdit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELONG(8, 8));

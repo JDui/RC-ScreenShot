@@ -1,6 +1,7 @@
 #include "capture.hpp"
 #include "config.hpp"
 #include "editor.hpp"
+#include "annotation.hpp"
 #include "exporter.hpp"
 #include "stitch.hpp"
 #include "unit_detector.hpp"
@@ -126,7 +127,11 @@ void TestConfigRoundTrip() {
   config.text.size = 42;
   config.text.opacity = 0.75f;
   config.text.vertical = true;
-  config.text.shadow = true;
+  config.text.outline = false;
+  config.text.outlineWidth = 3;
+  config.penStabilization = .67f;
+  config.rectangle.cornerRadius = 18;
+  config.arrowOptions = {rc::ArrowKind::DashedCurve, .72f};
   config.text.color.rgba = 0x34C759FF;
   std::wstring error;
   CHECK(store.Save(config, &error));
@@ -143,7 +148,10 @@ void TestConfigRoundTrip() {
   CHECK(loaded.text.size == 42);
   CHECK(std::abs(loaded.text.opacity - 0.75f) < 0.001f);
   CHECK(loaded.text.vertical);
-  CHECK(loaded.text.shadow);
+  CHECK(!loaded.text.outline && loaded.text.outlineWidth == 3);
+  CHECK(loaded.penStabilization == .67f);
+  CHECK(loaded.rectangle.cornerRadius == 18);
+  CHECK(loaded.arrowOptions.kind == rc::ArrowKind::DashedCurve && loaded.arrowOptions.curvature == .72f);
   CHECK(loaded.text.color.rgba == 0x34C759FF);
 }
 
@@ -225,6 +233,24 @@ void TestPenPressureCurve() {
   CHECK(std::abs(rc::PenPointWidth(pen, 0) - 13.5f) < 0.01f);
   CHECK(std::abs(rc::PenPointWidth(pen, 2) - 5.5f) < 0.01f);
   CHECK(std::abs(rc::PenMaximumWidth(pen) - 13.5f) < 0.01f);
+}
+
+void TestAnnotationGeometry() {
+  rc::ShapeCommand shape{rc::ShapeKind::Rectangle, {100, 50}, {20, 10}};
+  shape.style.cornerRadius = 80;
+  CHECK(rc::CornerRadius(shape) == 20);
+  shape.kind = rc::ShapeKind::Arrow;
+  rc::InitializeArrow(shape, {rc::ArrowKind::Curve, .8f});
+  const auto path = rc::MakeArrowPath(shape);
+  CHECK(rc::DistanceToSegment(path.At(.25f), shape.start, shape.end) > 1);
+  CHECK(rc::MakeArrowPath(shape).controlA.x == path.controlA.x);
+  shape.arrow.curvature = 0;
+  CHECK(rc::DistanceToSegment(rc::MakeArrowPath(shape).At(.25f), shape.start, shape.end) < .001f);
+  rc::PenCommand pen{{{0, 0}, {4, 4}, {8, 0}}, {}, {}, 0};
+  CHECK(rc::PenTrace(pen)[1].point.y == 4);
+  pen.stabilization = 1;
+  const auto points = rc::PenTrace(pen);
+  CHECK(points.front().point.x == 0 && points.back().point.x == 8 && points[1].point.y < 4);
 }
 
 void TestTextRendering() {
@@ -1129,6 +1155,7 @@ int wmain() {
   TestEditorHistory();
   TestBlankCaptureGuard();
   TestPenPressureCurve();
+  TestAnnotationGeometry();
   TestTextRendering();
   TestExportUsesFrameAsShadow();
   TestMosaic();
