@@ -130,6 +130,7 @@ void TestConfigRoundTrip() {
   config.text.outline = false;
   config.text.outlineWidth = 3;
   config.penStabilization = .67f;
+  config.lineDensity = .37f;
   config.rectangle.cornerRadius = 18;
   config.arrowOptions = {rc::ArrowKind::DashedCurve, .72f};
   config.text.color.rgba = 0x34C759FF;
@@ -150,6 +151,7 @@ void TestConfigRoundTrip() {
   CHECK(loaded.text.vertical);
   CHECK(!loaded.text.outline && loaded.text.outlineWidth == 3);
   CHECK(loaded.penStabilization == .67f);
+  CHECK(loaded.lineDensity == .37f);
   CHECK(loaded.rectangle.cornerRadius == 18);
   CHECK(loaded.arrowOptions.kind == rc::ArrowKind::DashedCurve && loaded.arrowOptions.curvature == .72f);
   CHECK(loaded.text.color.rgba == 0x34C759FF);
@@ -235,6 +237,36 @@ void TestPenPressureCurve() {
   CHECK(std::abs(rc::PenMaximumWidth(pen) - 13.5f) < 0.01f);
 }
 
+void TestPenSnapAndLineDensity() {
+  constexpr int width = 60, height = 44, stride = width * 4 + 8;
+  std::vector<uint8_t> pixels(stride * height, 0);
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      pixels[y * stride + x * 4] = x >= 24 ? 200 : 0;
+      pixels[y * stride + x * 4 + 1] = y >= 18 ? 150 : 0;
+    }
+  }
+  const auto vertical = rc::SnapPenPoint(pixels, width, height, stride, {19, 28}, {0, 3});
+  const auto horizontal = rc::SnapPenPoint(pixels, width, height, stride, {40, 21}, {3, 0});
+  CHECK(vertical.x == 24 && vertical.y == 28);
+  CHECK(horizontal.x == 40 && horizontal.y == 18);
+  const auto blank = rc::SnapPenPoint(pixels, width, height, stride, {3, 2}, {1, 1});
+  CHECK(blank.x == 3 && blank.y == 2);
+  std::fill(pixels.begin(), pixels.end(), 0);
+  for (int y = 0; y < height; ++y) pixels[y * stride + y * 4] = 255;
+  const auto diagonal = rc::SnapPenPoint(pixels, width, height, stride, {16, 20}, {2, 2});
+  CHECK(std::abs(diagonal.x - diagonal.y) <= 1.f);
+  rc::ShapeCommand line{rc::ShapeKind::Line, {10, 10}, {260, 10}};
+  CHECK(rc::MakeLinePattern(line).gap == 0);
+  line.lineDensity = 0;
+  const auto sparse = rc::MakeLinePattern(line);
+  CHECK(sparse.gap > 20 && sparse.dash > 0);
+  CHECK(rc::HitLine(line, line.start, 5) && rc::HitLine(line, line.end, 5));
+  CHECK(!rc::HitLine(line, {10 + sparse.dash + sparse.gap / 2, 10}, 5));
+  line.lineDensity = .6f;
+  CHECK(rc::MakeLinePattern(line).gap < sparse.gap);
+}
+
 void TestAnnotationGeometry() {
   rc::ShapeCommand shape{rc::ShapeKind::Rectangle, {100, 50}, {20, 10}};
   shape.style.cornerRadius = 80;
@@ -267,7 +299,7 @@ void TestTextRendering() {
   rc::RenderedImage image;
   rc::AppConfig config;
   std::wstring error;
-  CHECK(exporter.Render(snapshot, snapshot.virtualBounds, document, config, false, image, error));
+  CHECK(exporter.Render(snapshot, snapshot.virtualBounds, document, config, image, error));
   size_t redPixels = 0;
   for (size_t i = 0; i + 3 < image.bgra.size(); i += 4) {
     if (image.bgra[i + 2] > 180 && image.bgra[i + 1] < 180 && image.bgra[i] < 180) ++redPixels;
@@ -278,7 +310,7 @@ void TestTextRendering() {
   // red glyph pixels have to reach the second-line band near y >= 54.
   rc::EditorDocument multilineDocument;
   multilineDocument.Add(rc::TextCommand{{12, 10}, L"第一行\r\n第二行", style});
-  CHECK(exporter.Render(snapshot, snapshot.virtualBounds, multilineDocument, config, false,
+  CHECK(exporter.Render(snapshot, snapshot.virtualBounds, multilineDocument, config,
                         image, error));
   bool firstLinePixels = false, secondLinePixels = false;
   for (int y = 0; y < image.height; ++y) {
@@ -303,7 +335,7 @@ void TestTextRendering() {
   penDocument.Add(rc::PenCommand{{{20, 70}, {60, 70}, {100, 82}}, penStyle,
                                  {1.35f, 0.9f, 0.55f}});
   error.clear();
-  CHECK(exporter.Render(snapshot, snapshot.virtualBounds, penDocument, config, false, image, error));
+  CHECK(exporter.Render(snapshot, snapshot.virtualBounds, penDocument, config, image, error));
   size_t penPixels = 0;
   for (size_t i = 0; i + 3 < image.bgra.size(); i += 4) {
     if (image.bgra[i + 2] > 180 && image.bgra[i + 1] < 180 && image.bgra[i] < 180) ++penPixels;
@@ -327,7 +359,7 @@ void TestExportUsesFrameAsShadow() {
   rc::RenderedImage image;
   std::wstring error;
   CHECK(rc::ImageExporter{}.Render(snapshot, snapshot.virtualBounds, rc::EditorDocument{},
-                                   config, false, image, error));
+                                   config, image, error));
   CHECK(image.width == snapshot.width + 36 && image.height == snapshot.height + 36);
   const size_t sourceTopLeft = static_cast<size_t>(18 * image.stride + 18 * 4);
   CHECK(image.bgra[sourceTopLeft] == 12 && image.bgra[sourceTopLeft + 1] == 34 &&
@@ -338,30 +370,15 @@ void TestExportUsesFrameAsShadow() {
   }
   CHECK(redPixels == 0);
 
-  config.frameEnabled = false;
-  config.windowShadow = true;
-  rc::ImageExporter exporter;
-  CHECK(exporter.Render(snapshot, snapshot.virtualBounds, {}, config, true, image, error));
-  CHECK(image.transparentWindow);
   const auto alpha = [&](int x, int y) { return image.bgra[y * image.stride + x * 4 + 3]; };
   CHECK(alpha(0, 0) == 0 && alpha(34, 18) == 255);
   CHECK(alpha(34, 17) > 0 && alpha(34, 17) < alpha(34, 38) && alpha(34, 38) < 128);
   for (int y = 39; y < image.height; ++y) CHECK(alpha(34, y) <= alpha(34, y - 1));
   CHECK(alpha(34, image.height - 1) == 0);
-  const auto dir = std::filesystem::temp_directory_path() /
-      (L"rc-shadow-" + std::to_wstring(GetCurrentProcessId()));
-  std::filesystem::path saved;
-  CHECK(exporter.Save(image, dir, L"window.jpg", 90, saved, error));
-  CHECK(saved.extension() == L".png");
-  int w = 0, h = 0;
-  std::vector<uint8_t> decoded;
-  CHECK(LoadBgra(saved, decoded, w, h));
-  CHECK(decoded == image.bgra);
-  std::filesystem::remove(saved);
-  std::filesystem::remove(dir);
-  config.windowShadow = false;
-  CHECK(exporter.Render(snapshot, snapshot.virtualBounds, {}, config, true, image, error));
-  CHECK(!image.transparentWindow && image.width == 32 && image.height == 20);
+  config.frameEnabled = false;
+  CHECK(rc::ImageExporter{}.Render(snapshot, snapshot.virtualBounds, {}, config, image, error));
+  CHECK(image.width == snapshot.width && image.height == snapshot.height);
+  CHECK(image.bgra == snapshot.bgra);
 }
 
 void TestMosaic() {
@@ -846,14 +863,14 @@ void TestCoordinatesAndHdrIntersection() {
   rc::ImageExporter exporter;
   rc::RenderedImage image;
   std::wstring error;
-  const bool renderedSdr = exporter.Render(snapshot, {-80, -30, -20, 20}, document, config, false, image, error);
+  const bool renderedSdr = exporter.Render(snapshot, {-80, -30, -20, 20}, document, config, image, error);
   if (!renderedSdr) std::cerr << "SDR render error: " << rc::ToUtf8(error) << '\n';
   CHECK(renderedSdr);
   CHECK(image.width == 60 && image.height == 50);
   CHECK(!image.hasHdr);
   CHECK(image.bgra[0] == 20 && image.bgra[1] == 20 && image.bgra[2] == 20 && image.bgra[3] == 255);
   error.clear();
-  const bool renderedHdr = exporter.Render(snapshot, {-20, -30, 20, 20}, document, config, false, image, error);
+  const bool renderedHdr = exporter.Render(snapshot, {-20, -30, 20, 20}, document, config, image, error);
   if (!renderedHdr) std::cerr << "HDR render error: " << rc::ToUtf8(error) << '\n';
   CHECK(renderedHdr);
   CHECK(image.hasHdr);
@@ -1155,6 +1172,7 @@ int wmain() {
   TestEditorHistory();
   TestBlankCaptureGuard();
   TestPenPressureCurve();
+  TestPenSnapAndLineDensity();
   TestAnnotationGeometry();
   TestTextRendering();
   TestExportUsesFrameAsShadow();

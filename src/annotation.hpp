@@ -15,6 +15,12 @@ struct ArrowPath {
 void InitializeArrow(ShapeCommand& shape, ArrowOptions options);
 ArrowPath MakeArrowPath(const ShapeCommand& shape);
 float CornerRadius(const ShapeCommand& shape);
+struct LinePattern {
+  float dash = 0;
+  float gap = 0;
+};
+LinePattern MakeLinePattern(const ShapeCommand& shape);
+bool HitLine(const ShapeCommand& shape, PointF point, float tolerance);
 struct PenSample {
   PointF point;
   float width;

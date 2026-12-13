@@ -86,11 +86,72 @@ float DistanceToSegment(PointF point, PointF a, PointF b) {
   return std::hypot(point.x - (a.x + t * dx), point.y - (a.y + t * dy));
 }
 
+PointF SnapPenPoint(std::span<const uint8_t> bgra, int width, int height, int stride,
+                    PointF cursor, PointF movement, std::optional<PointF> previous) {
+  if (width < 3 || height < 3 || stride < width * 4 ||
+      bgra.size() < static_cast<size_t>(height - 1) * stride + static_cast<size_t>(width) * 4)
+    return cursor;
+  constexpr int radius = 9;
+  const int cx = static_cast<int>(std::lround(cursor.x));
+  const int cy = static_cast<int>(std::lround(cursor.y));
+  const float speed = std::max(1.f, std::hypot(movement.x, movement.y));
+  float bestScore = 0;
+  PointF best = cursor;
+  // Compare adjacent pixel columns/rows. Averaging signed RGB differences
+  // along the edge rejects isolated specks without losing thin colored rules.
+  for (bool vertical : {true, false}) {
+    const int normal = vertical ? 4 : stride;
+    const int tangent = vertical ? stride : 4;
+    const int maxX = std::min(width - (vertical ? 1 : 2), cx + radius);
+    const int maxY = std::min(height - (vertical ? 2 : 1), cy + radius);
+    const float crossing = std::abs(vertical ? movement.x : movement.y) / speed;
+    for (int y = std::max(1, cy - radius); y <= maxY; ++y) {
+      for (int x = std::max(1, cx - radius); x <= maxX; ++x) {
+        const auto* p = bgra.data() + static_cast<size_t>(y) * stride + x * 4;
+        int contrast = 0;
+        const bool diagonalRoom = vertical ? x >= 2 && x + 1 < width : y >= 2 && y + 1 < height;
+        for (int channel = 0; channel < 3; ++channel) {
+          const auto* c = p + channel;
+          const int center = c[0] - c[-normal];
+          if (std::abs(center) < 24) continue;
+          // Follow a one-pixel diagonal as well as horizontal/vertical rules.
+          // A single isolated pixel has no matching transition on either side.
+          const auto along = [&](int step) {
+            const int sides = c[step] - c[step - normal] + c[-step] - c[-step - normal];
+            if (center * sides > 0)
+              contrast = std::max(contrast, std::min(std::abs(center), std::abs(sides)));
+          };
+          along(tangent);
+          if (diagonalRoom) {
+            along(tangent + normal);
+            along(tangent - normal);
+          }
+        }
+        if (contrast < 24) continue;
+        // The center of the transition lies between the two source pixels.
+        const PointF hit{vertical ? static_cast<float>(x) : std::clamp(cursor.x, x + 0.f, x + 1.f),
+                         vertical ? std::clamp(cursor.y, y + 0.f, y + 1.f) : static_cast<float>(y)};
+        const float dx = hit.x - cursor.x, dy = hit.y - cursor.y;
+        const float squared = dx * dx + dy * dy;
+        if (squared > radius * radius) continue;
+        float score = 105.f + .35f * std::min(contrast, 160) - squared - 54.f * crossing;
+        if (previous) {
+          // Prefer staying on the same contour when several parallel edges compete.
+          const float jump = vertical ? std::abs(hit.x - previous->x) : std::abs(hit.y - previous->y);
+          score -= std::min(35.f, jump * 6.f);
+        }
+        if (score > bestScore) { bestScore = score; best = hit; }
+      }
+    }
+  }
+  return best;
+}
+
 PointF ConstrainShapeEnd(ShapeKind kind, PointF start, PointF end, const RectF& canvas,
-                         bool shift) {
+                         bool constrained) {
   end.x = std::clamp(end.x, canvas.left, canvas.right);
   end.y = std::clamp(end.y, canvas.top, canvas.bottom);
-  if (!shift) return end;
+  if (!constrained) return end;
   float dx = end.x - start.x;
   float dy = end.y - start.y;
   if (kind == ShapeKind::Rectangle || kind == ShapeKind::Ellipse) {

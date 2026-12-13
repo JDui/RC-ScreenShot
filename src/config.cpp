@@ -351,6 +351,7 @@ AppConfig ConfigStore::Load(std::wstring* warning) const {
     LoadShape(editor->Find("rectangle"), config.rectangle);
     LoadShape(editor->Find("ellipse"), config.ellipse);
     LoadStroke(editor->Find("line"), config.line);
+    config.lineDensity = ReadFloat(editor, "lineDensity", config.lineDensity, 0, 1);
     LoadStroke(editor->Find("arrow"), config.arrow);
     config.penStabilization = ReadFloat(editor, "penStabilization", config.penStabilization, 0, 1);
     config.arrowOptions.kind = static_cast<ArrowKind>(ReadInt(editor, "arrowKind", 0, 0, 4));
@@ -373,9 +374,6 @@ AppConfig ConfigStore::Load(std::wstring* warning) const {
       config.mosaicBlurRadius = ReadFloat(mosaic, "blurRadius", config.mosaicBlurRadius, 1.0f, 64.0f);
       config.mosaicFeather = ReadFloat(mosaic, "feather", config.mosaicFeather, -1.0f, 32.0f);
     }
-  }
-  if (const Json* window = root->Find("windowCapture")) {
-    config.windowShadow = ReadBool(window, "shadow", config.windowShadow);
   }
   if (const Json* scroll = root->Find("scroll")) {
     config.scrollSpeed = ReadFloat(scroll, "speed", config.scrollSpeed, 0.1f, 4.0f);
@@ -422,6 +420,7 @@ bool ConfigStore::Save(const AppConfig& config, std::wstring* error) const {
          << "  \"editor\": {\n    \"pen\": ";
   WriteStroke(stream, config.pen, 4);
   stream << ",\n    \"penStabilization\": " << config.penStabilization
+         << ",\n    \"lineDensity\": " << config.lineDensity
          << ",\n    \"arrowKind\": " << static_cast<int>(config.arrowOptions.kind)
          << ",\n    \"arrowCurvature\": " << config.arrowOptions.curvature;
   stream << ",\n    \"rectangle\": "; WriteShape(stream, config.rectangle, 4);
@@ -442,7 +441,6 @@ bool ConfigStore::Save(const AppConfig& config, std::wstring* error) const {
          << ", \"pixelSize\": " << config.mosaicPixelSize
          << ", \"blurRadius\": " << config.mosaicBlurRadius
          << ", \"feather\": " << config.mosaicFeather << "}\n  },\n"
-         << "  \"windowCapture\": {\"shadow\": " << (config.windowShadow ? "true" : "false") << "},\n"
          << "  \"scroll\": {\"speed\": " << std::clamp(config.scrollSpeed, 0.1f, 4.0f) << "},\n"
          << "  \"ui\": {\"language\": \"" << Escape(ToUtf8(config.language))
          << "\", \"theme\": \"" << Escape(ToUtf8(config.theme))

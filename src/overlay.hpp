@@ -31,7 +31,6 @@ struct OverlayResult {
   CaptureCompletion completion = CaptureCompletion::Cancel;
   RECT selection{};  // virtual desktop coordinates
   EditorDocument document;
-  bool windowSelection = false;
   std::shared_ptr<LongCaptureImage> longImage;
 };
 
@@ -103,6 +102,7 @@ class CaptureOverlay {
   void EndSelection(POINT point);
   void BeginEditGesture(POINT point);
   void StartDrawing(PointF local);
+  PointF SnapPenToCanvas(PointF cursor, PointF movement, std::optional<PointF> previous) const;
   void ContinueEditGesture(POINT point);
   void CancelEditGesture();
   void SetAdjustedSelection(const RECT& next);
@@ -267,7 +267,7 @@ class CaptureOverlay {
   enum class PropertyAction {
     Size, Color, Opacity, FillColor, FillOpacity, FillToggle,
     MosaicPixel, MosaicBlur, MosaicStrength, MosaicFeather, FrameToggle, TextHorizontal, TextVertical, TextOutline,
-    CornerRadius, Stabilization, Curvature, OutlineWidth,
+    CornerRadius, Stabilization, Curvature, LineDensity, OutlineWidth,
     ArrowFilled, ArrowOpen, ArrowDashed, ArrowCurve, ArrowDashedCurve
   };
   struct PropertyButton {
@@ -302,6 +302,7 @@ class CaptureOverlay {
   ArrowOptions& ActiveArrow();
   const ArrowOptions& ActiveArrow() const;
   float& ActiveStabilization();
+  float& ActiveLineDensity();
   SliderRange RangeFor(PropertyAction action) const;
   void DrawSlider(PropertyAction action, const RECT& rect);
   bool BeginSlider(POINT point);
@@ -444,7 +445,6 @@ class CaptureOverlay {
   void RestoreToolbar(const ToolbarState& state);
   bool settingPreview_ = false;
   POINT settingPreviewPoint_{};
-  bool windowSelection_ = false;
   SelectionAdjustment selectionAdjustment_ = SelectionAdjustment::None;
   RECT selectionBeforeAdjust_{};
   POINT dragStart_{};
@@ -455,6 +455,8 @@ class CaptureOverlay {
   POINT lastCanvasPoint_{};
   std::chrono::steady_clock::time_point penLastSampleTime_{};
   float penWidthScale_ = 1.0f;
+  PointF penInput_{};
+  bool penSnapping_ = false;
   RECT selection_{};  // overlay-local coordinates
   RECT hoverRect_{};
   RECT hoverTargetRect_{};

@@ -18,6 +18,14 @@
 namespace rc {
 namespace {
 
+bool IsDrawingModifier(WPARAM key) {
+  return key == VK_SHIFT || key == VK_CONTROL || key == VK_MENU;
+}
+
+bool DrawingModifierDown() {
+  return ((GetKeyState(VK_SHIFT) | GetKeyState(VK_CONTROL) | GetKeyState(VK_MENU)) & 0x8000) != 0;
+}
+
 constexpr wchar_t kOverlayClass[] = L"RC-ScreenShot.Overlay";
 constexpr UINT_PTR kUnitTimer = 1;
 constexpr UINT_PTR kSettingPreviewTimer = 2;
@@ -328,7 +336,7 @@ bool HitCommandGeometry(const EditCommand& command, PointF point) {
   if (const auto* shape = std::get_if<ShapeCommand>(&command)) {
     const float tolerance = std::max(5.0f, shape->style.stroke.width * 0.5f + 4.0f);
     if (shape->kind == ShapeKind::Line)
-      return DistanceToSegment(point, shape->start, shape->end) <= tolerance;
+      return HitLine(*shape, point, tolerance);
     if (shape->kind == ShapeKind::Arrow) {
       const auto arrow = MakeArrowPath(*shape);
       PointF previous = arrow.start;
@@ -1048,7 +1056,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
     case WM_KEYDOWN: {
       const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
       const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-      if (wParam == VK_SHIFT) { RefreshShapeConstraint(); return 0; }
+      if (IsDrawingModifier(wParam)) { RefreshShapeConstraint(); return 0; }
       if (wParam == VK_ESCAPE) { HandleEscape(); return 0; }
       if (drawing_ || propertySliderDragging_ || toolbarDragging_) return 0;
       if (scrollCapturing_) {
@@ -1159,8 +1167,14 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
       }
       return 0;
     }
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+      // Alt arrives as a system key. Leave Alt+Tab, Alt+F4 and other
+      // non-modifier keys to the normal Windows message handler.
+      if (!IsDrawingModifier(wParam)) break;
+      [[fallthrough]];
     case WM_KEYUP:
-      if (wParam == VK_SHIFT) RefreshShapeConstraint();
+      if (IsDrawingModifier(wParam)) RefreshShapeConstraint();
       return 0;
     case WM_DESTROY: hwnd_ = nullptr; return 0;
   }
@@ -2279,6 +2293,7 @@ void CaptureOverlay::DrawSettingPreview() {
   const auto kind = tool_ == Tool::Rectangle ? ShapeKind::Rectangle : tool_ == Tool::Ellipse ? ShapeKind::Ellipse
                   : tool_ == Tool::Line ? ShapeKind::Line : ShapeKind::Arrow;
   ShapeCommand sample{kind, {left, top}, {left + width, top + height}, shapeStyle, config_.arrowOptions};
+  sample.lineDensity = config_.lineDensity;
   if (kind == ShapeKind::Line || kind == ShapeKind::Arrow) sample.start.y = sample.end.y = top + height * .5f;
   annotationLayer_.Draw(renderTarget_.Get(), d2dFactory_.Get(), dwriteFactory_.Get(), sample);
 }
@@ -2680,7 +2695,6 @@ void CaptureOverlay::CycleMode() {
 }
 
 void CaptureOverlay::BeginSelection(POINT point) {
-  windowSelection_ = false;
   if (mode_ == SelectionMode::Unit && !hoverUnitRects_.empty()) {
     // Direct level picking: clicking a visible outline commits exactly that
     // level, without wheeling to it first.
@@ -2693,7 +2707,6 @@ void CaptureOverlay::BeginSelection(POINT point) {
       HasArea(hoverTargetRect_)) {
     selection_ = hoverTargetRect_;
     SetHoverTarget(hoverTargetRect_, true);
-    windowSelection_ = mode_ == SelectionMode::Window;
     editing_ = true;
     SuppressUnitDetection();
     BeginSnapshotDockAnimation();
@@ -2775,10 +2788,25 @@ void CaptureOverlay::BeginEditGesture(POINT point) {
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+PointF CaptureOverlay::SnapPenToCanvas(PointF cursor, PointF movement, std::optional<PointF> previous) const {
+  if (longPreview_ && longCaptureResult_) {
+    const auto& image = *longCaptureResult_;
+    return SnapPenPoint(image.bgra, image.width, image.height, image.stride, cursor, movement, previous);
+  }
+  if (selection_.left < 0 || selection_.top < 0 || selection_.right > snapshot_.width ||
+      selection_.bottom > snapshot_.height || !HasArea(selection_)) return cursor;
+  const size_t offset = static_cast<size_t>(selection_.top) * snapshot_.bgraStride + selection_.left * 4;
+  return SnapPenPoint(std::span<const uint8_t>(snapshot_.bgra).subspan(offset),
+                      selection_.right - selection_.left, selection_.bottom - selection_.top,
+                      snapshot_.bgraStride, cursor, movement, previous);
+}
+
 void CaptureOverlay::StartDrawing(PointF local) {
   if (tool_ == Tool::Pen) {
     penLastSampleTime_ = std::chrono::steady_clock::now();
     penWidthScale_ = 1.0f;
+    penInput_ = local;
+    penSnapping_ = false;
     previewCommand_ = PenCommand{{local}, config_.pen, {penWidthScale_}, config_.penStabilization};
   }
   else if (tool_ == Tool::MosaicBrush) previewCommand_ = MosaicCommand{true, {local}, {}, config_.mosaicStyle,
@@ -2795,6 +2823,7 @@ void CaptureOverlay::StartDrawing(PointF local) {
                          : ShapeSetting{kind == ShapeKind::Line ? config_.line : config_.arrow, {}, 0};
     ShapeCommand shape{kind, local, local, style};
     if (kind == ShapeKind::Arrow) InitializeArrow(shape, config_.arrowOptions);
+    if (kind == ShapeKind::Line) shape.lineDensity = config_.lineDensity;
     previewCommand_ = shape;
   }
 }
@@ -2828,23 +2857,35 @@ void CaptureOverlay::ContinueEditGesture(POINT point) {
   local.x = std::clamp(local.x, 0.0f, canvas.right);
   local.y = std::clamp(local.y, 0.0f, canvas.bottom);
   if (auto* pen = std::get_if<PenCommand>(&*previewCommand_)) {
-    const float distance = pen->points.empty()
-                               ? 0.0f
-                               : std::hypot(local.x - pen->points.back().x, local.y - pen->points.back().y);
-    if (pen->points.empty() || distance >= 1.25f) {
-      const auto now = std::chrono::steady_clock::now();
-      const float elapsed = std::clamp(std::chrono::duration<float>(now - penLastSampleTime_).count(),
-                                       0.004f, 0.12f);
-      const float targetScale = PenWidthScaleForSpeed(distance / elapsed);
-      const float smoothing = std::clamp(elapsed * 18.0f, 0.16f, 0.55f);
-      penWidthScale_ = std::lerp(penWidthScale_, targetScale, smoothing);
-      pen->points.push_back(local);
-      pen->widthScales.push_back(penWidthScale_);
-      penLastSampleTime_ = now;
+    const PointF delta{local.x - penInput_.x, local.y - penInput_.y};
+    const float distance = std::hypot(delta.x, delta.y);
+    if (distance < 1.25f) return;
+    const bool snap = DrawingModifierDown();
+    const auto now = std::chrono::steady_clock::now();
+    const float elapsed = std::clamp(std::chrono::duration<float>(now - penLastSampleTime_).count(),
+                                     0.004f, 0.12f);
+    const float targetScale = PenWidthScaleForSpeed(distance / elapsed);
+    const float scale = std::lerp(penWidthScale_, targetScale, std::clamp(elapsed * 18.f, .16f, .55f));
+    if (snap && pen->points.size() == 1 && !penSnapping_)
+      pen->points.front() = SnapPenToCanvas(penInput_, delta, {});
+    // Sample between coalesced mouse events so fast drags follow a bend.
+    // Pressure follows actual hand speed, independent of the snap distance.
+    const int steps = snap ? std::clamp(static_cast<int>(std::ceil(distance / 3.f)), 1, 96) : 1;
+    for (int i = 1; i <= steps; ++i) {
+      const float t = static_cast<float>(i) / steps;
+      PointF p{std::lerp(penInput_.x, local.x, t), std::lerp(penInput_.y, local.y, t)};
+      const auto last = pen->points.back();
+      if (snap) p = SnapPenToCanvas(p, delta, penSnapping_ || i > 1 ? std::optional{last} : std::nullopt);
+      if (std::hypot(p.x - last.x, p.y - last.y) < 1.f) continue;
+      pen->points.push_back(p);
+      pen->widthScales.push_back(std::lerp(penWidthScale_, scale, t));
     }
+    penInput_ = local;
+    penSnapping_ = snap;
+    penWidthScale_ = scale;
+    penLastSampleTime_ = now;
   } else if (auto* shape = std::get_if<ShapeCommand>(&*previewCommand_)) {
-    shape->end = ConstrainShapeEnd(shape->kind, shape->start, local, canvas,
-        (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+    shape->end = ConstrainShapeEnd(shape->kind, shape->start, local, canvas, DrawingModifierDown());
   } else if (auto* mosaic = std::get_if<MosaicCommand>(&*previewCommand_)) {
     if (mosaic->brush) {
       const PointF last = mosaic->points.back();
@@ -3027,7 +3068,6 @@ void CaptureOverlay::ReturnToSelection() {
   mosaicPreviewSignature_ = 0;
   editing_ = false;
   toolbarPositionSet_ = false;
-  windowSelection_ = false;
   selection_ = {};
 
   KillTimer(hwnd_, kSnapshotDockTimer);
@@ -3115,12 +3155,11 @@ void CaptureOverlay::Complete(CaptureCompletion completion) {
                                -static_cast<float>(exportTop));
     }
     result.document = std::move(exportDocument);
-    result.windowSelection = windowSelection_;
     result.selection = {0, 0, static_cast<LONG>(exportWidth),
                         static_cast<LONG>(exportHeight)};
     result.longImage = std::move(longCaptureResult_);
   } else {
-    result.document = std::move(document_); result.windowSelection = windowSelection_;
+    result.document = std::move(document_);
     result.selection = selection_;
     OffsetRect(&result.selection, snapshot_.virtualBounds.left, snapshot_.virtualBounds.top);
   }
@@ -3781,7 +3820,7 @@ bool CaptureOverlay::ContinueLineAdjustment(PointF delta, const RectF& canvas) {
     PointF& moving = atStart ? shape.start : shape.end;
     const PointF fixed = atStart ? shape.end : shape.start;
     moving = ConstrainShapeEnd(shape.kind, fixed, {moving.x + delta.x, moving.y + delta.y},
-                              canvas, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                              canvas, DrawingModifierDown());
   } else return false;
   document_.Replace(*selectedCommand_, std::move(updated));
   return true;
@@ -4157,8 +4196,7 @@ RECT CaptureOverlay::ToolbarRect() const {
   const LONG width = std::min<LONG>(ToolbarCurrentWidth(), work.right - work.left);
   const LONG reserved = std::min<LONG>(longCaptureMode_ ? kToolbarSelectHeight : kToolbarEditHeight,
                                        work.bottom - work.top);
-  const bool extraRow = tool_ == Tool::Text || tool_ == Tool::Rectangle || tool_ == Tool::Ellipse ||
-                        tool_ == Tool::Pen || tool_ == Tool::Arrow;
+  const bool extraRow = ThreeSliders() || tool_ == Tool::Rectangle || tool_ == Tool::Ellipse;
   const bool compact = tool_ == Tool::Select || (longPreview_ && longPreviewStage_ == LongPreviewStage::Crop);
   const LONG height = std::min<LONG>(reserved, compact ? kToolbarSelectHeight :
                                      extraRow ? kToolbarEditHeight : kToolbarPropertyTop);
@@ -4341,7 +4379,7 @@ void CaptureOverlay::DrawBarUtilityButtons(float alpha) {
 }
 
 bool CaptureOverlay::ThreeSliders() const {
-  return tool_ == Tool::Text || tool_ == Tool::Arrow || tool_ == Tool::Pen;
+  return tool_ == Tool::Text || tool_ == Tool::Arrow || tool_ == Tool::Line || tool_ == Tool::Pen;
 }
 
 // Every slider has the same travel within a given toolbar. Tools with three
@@ -4470,6 +4508,7 @@ void CaptureOverlay::SetSliderValue(PropertyAction action, float value) {
   switch (action) {
     case PropertyAction::CornerRadius: ActiveShape()->cornerRadius = value; break;
     case PropertyAction::Curvature: ActiveArrow().curvature = value; break;
+    case PropertyAction::LineDensity: ActiveLineDensity() = value; break;
     case PropertyAction::Stabilization: ActiveStabilization() = value; break;
     case PropertyAction::OutlineWidth: ActiveTextStyle()->outlineWidth = value; break;
     case PropertyAction::Size: SetActiveSize(value); return;
@@ -4487,6 +4526,7 @@ float CaptureOverlay::SliderValue(PropertyAction action) {
   switch (action) {
     case PropertyAction::CornerRadius: return ActiveShape()->cornerRadius;
     case PropertyAction::Curvature: return ActiveArrow().curvature;
+    case PropertyAction::LineDensity: return ActiveLineDensity();
     case PropertyAction::Stabilization: return ActiveStabilization();
     case PropertyAction::OutlineWidth: return ActiveTextStyle()->outlineWidth;
     case PropertyAction::Size: return ActiveSize();
@@ -4524,7 +4564,7 @@ void CaptureOverlay::DrawSlider(PropertyAction action, const RECT& rect) {
   const float y = (rect.top + rect.bottom) * .5f;
   const float left = static_cast<float>(track.left);
   const float right = static_cast<float>(track.right);
-  const bool percent = action == PropertyAction::Opacity || action == PropertyAction::FillOpacity ||
+  const bool percent = action == PropertyAction::LineDensity || action == PropertyAction::Opacity || action == PropertyAction::FillOpacity ||
                        action == PropertyAction::Stabilization || action == PropertyAction::Curvature;
   const bool disabled = SliderDisabled(action);
   const float value = SliderValue(action);
@@ -4547,7 +4587,11 @@ void CaptureOverlay::DrawSlider(PropertyAction action, const RECT& rect) {
   for (bool high : {false, true}) {
     const float cx = high ? right + 11 : left - 11;
     brush->SetColor(high ? accent : ink);
-    if (action == PropertyAction::Curvature || action == PropertyAction::Stabilization) {
+    if (action == PropertyAction::LineDensity) {
+      if (high) renderTarget_->DrawLine({cx - 6, y}, {cx + 6, y}, brush.Get(), 2.f);
+      else for (float offset : {-6.f, -1.f, 4.f})
+        renderTarget_->DrawLine({cx + offset, y}, {cx + offset + 2, y}, brush.Get(), 2.f);
+    } else if (action == PropertyAction::Curvature || action == PropertyAction::Stabilization) {
       PointF last{cx - 6, y};
       for (int i = 1; i <= 12; ++i) {
         const float wave = action == PropertyAction::Curvature ? (high ? 4.f : 0.f) * std::sin(i * .524f)
@@ -4778,7 +4822,17 @@ void CaptureOverlay::DrawToolbar() {
     const auto caption = [&](const RECT& cell, std::wstring_view label) {
       DrawText(label, ToD2D(cell), 12, ink, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_FONT_WEIGHT_MEDIUM);
     };
-    if (tool_ == Tool::Pen) {
+    if (tool_ == Tool::Line) {
+      RECT title = row.left;
+      title.right = title.left + 72;
+      caption(title, ActiveLineDensity() >= 1 ? L"实线" : L"虚线密度");
+      ShapeCommand sample{ShapeKind::Line, {title.right + 8.f, y}, {row.left.right - 8.f, y}};
+      sample.style.stroke = *ActiveStroke();
+      sample.style.stroke.width = std::clamp(sample.style.stroke.width, 1.5f, 8.f);
+      sample.style.stroke.opacity = std::max(.4f, sample.style.stroke.opacity);
+      sample.lineDensity = ActiveLineDensity();
+      DrawShape(renderTarget_.Get(), d2dFactory_.Get(), sample);
+    } else if (tool_ == Tool::Pen) {
       RECT title = row.left;
       title.right = title.left + 72;
       caption(title, L"画笔防抖");
@@ -6904,6 +6958,7 @@ void CaptureOverlay::UpdateTooltip(POINT point) {
       case PropertyAction::ArrowDashedCurve: tooltipText_ = L"空心虚线曲箭头"; break;
       case PropertyAction::Curvature: tooltipText_ = ActiveArrow().Curved() ? L"曲率" : L"选用曲线箭头后可调节曲率"; break;
       case PropertyAction::CornerRadius: tooltipText_ = L"圆角半径（像素）"; break;
+      case PropertyAction::LineDensity: tooltipText_ = L"虚线密度，最右端为实线"; break;
       case PropertyAction::Stabilization: tooltipText_ = L"画笔防抖，0% 保留原始轨迹"; break;
       case PropertyAction::OutlineWidth:
         tooltipText_ = ActiveTextStyle()->outline ? L"描边宽度（像素）" : L"开启描边后可调节宽度";
@@ -6987,6 +7042,8 @@ std::vector<CaptureOverlay::PropertyButton> CaptureOverlay::PropertyButtons() co
                         PropertyAction::ArrowCurve, PropertyAction::ArrowDashedCurve})
       result.push_back({action, part(index++, 5), L""});
     slider(PropertyAction::Curvature, main.middle);
+  } else if (tool_ == Tool::Line) {
+    slider(PropertyAction::LineDensity, main.middle);
   } else if (tool_ == Tool::Pen) {
     slider(PropertyAction::Stabilization, main.middle);
   } else if (tool_ == Tool::Text) {
@@ -7161,6 +7218,14 @@ const ArrowOptions& CaptureOverlay::ActiveArrow() const {
         shape && shape->kind == ShapeKind::Arrow) return shape->arrow;
   }
   return config_.arrowOptions;
+}
+
+float& CaptureOverlay::ActiveLineDensity() {
+  if (selectedCommand_) {
+    if (auto* shape = std::get_if<ShapeCommand>(document_.At(*selectedCommand_));
+        shape && shape->kind == ShapeKind::Line) return shape->lineDensity;
+  }
+  return config_.lineDensity;
 }
 
 float& CaptureOverlay::ActiveStabilization() {

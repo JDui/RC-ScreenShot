@@ -144,7 +144,7 @@ void DrawVectorCommands(ID2D1RenderTarget* target, ID2D1Factory* d2dFactory,
 
 bool ImageExporter::Render(const DesktopSnapshot& snapshot, const RECT& selection,
                            const EditorDocument& document, const AppConfig& config,
-                           bool addWindowShadow, RenderedImage& image, std::wstring& error) const {
+                           RenderedImage& image, std::wstring& error) const {
   RECT clipped{};
   if (!IntersectRect(&clipped, &selection, &snapshot.virtualBounds)) {
     error = L"选区不在可捕获桌面范围内。"; return false;
@@ -153,8 +153,7 @@ bool ImageExporter::Render(const DesktopSnapshot& snapshot, const RECT& selectio
   const int sourceHeight = clipped.bottom - clipped.top;
   // “Frame” means the soft drop shadow around the captured content. Never
   // render its configurable annotation color as a solid border.
-  image.transparentWindow = addWindowShadow && config.windowShadow;
-  const int shadow = (config.frameEnabled || image.transparentWindow)
+  const int shadow = config.frameEnabled
       ? std::clamp(std::min(sourceWidth, sourceHeight) / 12, 18, 56) : 0;
   const int leftMargin = shadow, topMargin = shadow;
   const int rightMargin = shadow, bottomMargin = shadow;
@@ -330,10 +329,7 @@ bool ImageExporter::Save(const RenderedImage& image, const std::filesystem::path
   SYSTEMTIME time{}; GetLocalTime(&time);
   std::wstring filename = MakeFilename(filenameTemplate, time);
   if (std::filesystem::path(filename).extension().empty()) filename += L".jpg";
-  // Window shadows need a lossless alpha channel. HDR keeps its gain map.
-  if (image.transparentWindow && !image.hasHdr)
-    filename = std::filesystem::path(filename).replace_extension(L".png").wstring();
-  else if (image.hasHdr && _wcsicmp(std::filesystem::path(filename).extension().c_str(), L".png") == 0)
+  if (image.hasHdr && _wcsicmp(std::filesystem::path(filename).extension().c_str(), L".png") == 0)
     filename = std::filesystem::path(filename).replace_extension(L".jpg").wstring();
   savedPath = directory / filename;
   for (int suffix = 1; std::filesystem::exists(savedPath); ++suffix) {

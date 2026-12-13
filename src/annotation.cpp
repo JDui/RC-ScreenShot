@@ -75,6 +75,37 @@ float CornerRadius(const ShapeCommand& shape) {
                    std::abs(shape.end.y - shape.start.y) * .5f});
 }
 
+LinePattern MakeLinePattern(const ShapeCommand& shape) {
+  const float width = shape.style.stroke.width;
+  const float length = std::hypot(shape.end.x - shape.start.x, shape.end.y - shape.start.y);
+  const float density = std::clamp(shape.lineDensity, 0.f, 1.f);
+  if (density >= 1 || length < 2 * width + 2) return {};
+  // Account for two round caps in each gap. Fit a whole number of dashes
+  // so both handles always terminate on ink, even after a resize.
+  const float dash = std::max(5.f, width * 1.8f);
+  const float space = std::max(24.f, width * 7.f) * (1 - density) * (1 - density);
+  const float gap = width + space;
+  const float count = std::max(2.f, std::round((length + gap) / (dash + gap)));
+  const float scale = (length - (count - 1) * width) / (count * dash + (count - 1) * space);
+  return {dash * scale, width + space * scale};
+}
+
+bool HitLine(const ShapeCommand& shape, PointF point, float tolerance) {
+  if (DistanceToSegment(point, shape.start, shape.end) > tolerance) return false;
+  const auto pattern = MakeLinePattern(shape);
+  if (pattern.gap <= 0) return true;
+  const float dx = shape.end.x - shape.start.x, dy = shape.end.y - shape.start.y;
+  const float length = std::hypot(dx, dy);
+  const float distance = ((point.x - shape.start.x) * dx + (point.y - shape.start.y) * dy) / length;
+  const float period = pattern.dash + pattern.gap;
+  const float from = std::floor(std::clamp(distance, 0.f, length) / period) * period;
+  if (distance <= from + pattern.dash) return true;
+  const float nearest = (distance - from - pattern.dash < from + period - distance) ?
+      from + pattern.dash : std::min(length, from + period);
+  const auto p = Mix(shape.start, shape.end, nearest / length);
+  return std::hypot(point.x - p.x, point.y - p.y) <= tolerance;
+}
+
 void DrawShape(ID2D1RenderTarget* target, ID2D1Factory* factory, const ShapeCommand& shape,
                float dx, float dy, float minimumWidth) {
   const auto& style = shape.style;
@@ -96,7 +127,16 @@ void DrawShape(ID2D1RenderTarget* target, ID2D1Factory* factory, const ShapeComm
     if (fill) target->FillEllipse(ellipse, fill.Get());
     target->DrawEllipse(ellipse, stroke.Get(), width);
   } else if (shape.kind == ShapeKind::Line) {
-    target->DrawLine(point(shape.start), point(shape.end), stroke.Get(), width, RoundStyle(factory).Get());
+    const auto pattern = MakeLinePattern(shape);
+    ComPtr<ID2D1StrokeStyle> line;
+    if (pattern.gap > width) {
+      const float dashes[] = {pattern.dash / width, pattern.gap / width};
+      factory->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND,
+          D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND,
+          10, D2D1_DASH_STYLE_CUSTOM), dashes, 2, &line);
+    }
+    if (!line) line = RoundStyle(factory);
+    target->DrawLine(point(shape.start), point(shape.end), stroke.Get(), width, line.Get());
   } else {
     const auto path = MakeArrowPath(shape);
     const bool filled = shape.arrow.kind == ArrowKind::Filled;

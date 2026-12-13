@@ -49,6 +49,7 @@ struct ShapeCommand {
   // Signed control-point offsets, sampled once and retained across edits and undo.
   float bendA = 1.0f;
   float bendB = -1.0f;
+  float lineDensity = 1.0f;
 };
 
 struct MosaicCommand {
@@ -98,9 +99,12 @@ class EditorDocument {
 RectF NormalizeRect(PointF a, PointF b);
 bool Contains(const RectF& rect, PointF point);
 float DistanceToSegment(PointF point, PointF a, PointF b);
-// Clamp a drag to the canvas; Shift keeps equal sides or snaps to 15-degree angles.
+// Sample only the local area around the pointer, in image coordinates.
+PointF SnapPenPoint(std::span<const uint8_t> bgra, int width, int height, int stride,
+                    PointF cursor, PointF movement, std::optional<PointF> previous = {});
+// A drawing modifier keeps equal sides or snaps to 15-degree angles.
 PointF ConstrainShapeEnd(ShapeKind kind, PointF start, PointF end, const RectF& canvas,
-                         bool shift);
+                         bool constrained);
 float PenWidthScaleForSpeed(float pixelsPerSecond);
 float PenPointWidth(const PenCommand& command, size_t index);
 float PenMaximumWidth(const PenCommand& command);

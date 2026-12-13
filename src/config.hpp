@@ -78,6 +78,7 @@ struct AppConfig {
   ShapeSetting rectangle{};
   ShapeSetting ellipse{};
   StrokeSetting line{};
+  float lineDensity = 1.0f;  // 0 = widely spaced dashes, 1 = solid
   StrokeSetting arrow{};
   ArrowOptions arrowOptions{};
   TextSetting text{};
@@ -91,7 +92,6 @@ struct AppConfig {
   // current strength (pixel block / blur radius); 0 is a hard edge.
   float mosaicFeather = -1.0f;
 
-  bool windowShadow = true;
   // Relative scroll-capture step interval.  1.0 is the historical default;
   // 0.5 is half as fast (longer wait between capture+stitch steps), which is
   // the recommended starting point because gentler pacing lines up better
