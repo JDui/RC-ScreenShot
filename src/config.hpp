@@ -104,6 +104,7 @@ class ConfigStore {
   std::filesystem::path path_;
 };
 
+bool IsSymbolKey(UINT vk);
 std::wstring FormatHotkey(const HotkeySetting& hotkey);
 bool ParseHotkeyText(std::wstring_view text, HotkeySetting& out);
 

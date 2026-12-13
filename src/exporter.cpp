@@ -23,6 +23,46 @@ D2D1_COLOR_F D2DColor(const ColorSetting& color, float opacity = 1.0f) {
                       ((value >> 8) & 0xFF) / 255.0f, (value & 0xFF) / 255.0f * opacity);
 }
 
+// The integral of a Gaussian over a rectangle separates into two 1-D
+// lookups. Only the margin is shaded, with no blur of the captured pixels.
+void AddSoftShadow(RenderedImage& image, int pad) {
+  const auto coverage = [pad](int length, float sigma, float shift) {
+    std::vector<float> weights(length);
+    const float scale = 1.0f / (sigma * std::sqrt(2.0f));
+    for (int i = 0; i < length; ++i) {
+      const float center = i + 0.5f - shift;
+      weights[i] = 0.5f * (std::erf((center - pad) * scale) -
+                           std::erf((center - (length - pad)) * scale));
+    }
+    return weights;
+  };
+  const float spread = pad / 4.0f;
+  const auto ambientX = coverage(image.width, spread, 0);
+  const auto ambientY = coverage(image.height, spread, spread * .62f);
+  const auto contactX = coverage(image.width, spread * .28f, 0);
+  const auto contactY = coverage(image.height, spread * .28f, spread * .12f);
+  for (int y = 0; y < image.height; ++y) {
+    const auto shade = [&](int first, int last) {
+      for (int x = first; x < last; ++x) {
+        const float ambient = .24f * ambientX[x] * ambientY[y];
+        const float contact = .18f * contactX[x] * contactY[y];
+        auto* px = image.bgra.data() + static_cast<size_t>(y) * image.stride + x * 4;
+        // Pure black works in both straight-alpha PNG and premultiplied DIB.
+        px[0] = px[1] = px[2] = 0;
+        px[3] = static_cast<uint8_t>(std::lround(255 * (ambient + contact * (1 - ambient))));
+      }
+    };
+    if (y < pad || y >= image.height - pad) shade(0, image.width);
+    else { shade(0, pad); shade(image.width - pad, image.width); }
+  }
+}
+
+// JPEG carries no alpha. Composite the premultiplied pixels onto paper white
+// in both the SDR base and HDR reference so no black fringe or gain halo forms.
+uint8_t OnWhite(const uint8_t* pixel, int channel) {
+  return static_cast<uint8_t>(std::min(255, pixel[channel] + 255 - pixel[3]));
+}
+
 bool WriteAllAtomic(const std::filesystem::path& path, std::span<const uint8_t> bytes,
                     std::wstring& error) {
   const auto temporary = path.wstring() + L".tmp";
@@ -84,7 +124,7 @@ bool EncodeWicToStream(const RenderedImage& image, REFGUID container, IStream* s
     for (int y = 0; y < image.height; ++y) for (int x = 0; x < image.width; ++x) {
       const uint8_t* source = image.bgra.data() + static_cast<size_t>(y * image.stride + x * 4);
       uint8_t* destination = bgr.data() + static_cast<size_t>(y * writeStride + x * 3);
-      destination[0] = source[0]; destination[1] = source[1]; destination[2] = source[2];
+      for (int c = 0; c < 3; ++c) destination[c] = OnWhite(source, c);
     }
     pixels = bgr.data(); writeSize = static_cast<UINT>(bgr.size());
   }
@@ -241,7 +281,9 @@ bool ImageExporter::Render(const DesktopSnapshot& snapshot, const RECT& selectio
   const int sourceHeight = clipped.bottom - clipped.top;
   // “Frame” means the soft drop shadow around the captured content. Never
   // render its configurable annotation color as a solid border.
-  const int shadow = (config.frameEnabled || (addWindowShadow && config.windowShadow)) ? 18 : 0;
+  image.transparentWindow = addWindowShadow && config.windowShadow;
+  const int shadow = (config.frameEnabled || image.transparentWindow)
+      ? std::clamp(std::min(sourceWidth, sourceHeight) / 12, 18, 56) : 0;
   const int leftMargin = shadow, topMargin = shadow;
   const int rightMargin = shadow, bottomMargin = shadow;
   image.width = sourceWidth + leftMargin + rightMargin;
@@ -314,17 +356,6 @@ bool ImageExporter::Render(const DesktopSnapshot& snapshot, const RECT& selectio
   }
   target->BeginDraw();
   target->Clear(D2D1::ColorF(D2D1::ColorF::White));
-  if (shadow) {
-    for (int i = shadow; i > 0; i -= 2) {
-      const float alpha = 0.012f * (shadow - i + 2);
-      ComPtr<ID2D1SolidColorBrush> brush;
-      target->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, alpha), &brush);
-      target->FillRoundedRectangle(D2D1::RoundedRect(
-          D2D1::RectF(static_cast<float>(leftMargin - i), static_cast<float>(topMargin - i),
-                      static_cast<float>(leftMargin + sourceWidth + i),
-                      static_cast<float>(topMargin + sourceHeight + i)), 5.0f, 5.0f), brush.Get());
-    }
-  }
   target->DrawBitmap(d2dSource.Get(),
                      D2D1::RectF(static_cast<float>(leftMargin), static_cast<float>(topMargin),
                                  static_cast<float>(leftMargin + sourceWidth),
@@ -350,6 +381,8 @@ bool ImageExporter::Render(const DesktopSnapshot& snapshot, const RECT& selectio
            data + static_cast<size_t>(y * stride), static_cast<size_t>(image.stride));
   }
 
+  if (shadow) AddSoftShadow(image, shadow);
+
   // Preserve original HDR pixels where the SDR rendering stayed untouched. Changed pixels are
   // lifted to linear 203-nit reference white so annotations and mosaic remain geometrically exact.
   if (image.hasHdr) {
@@ -368,10 +401,10 @@ bool ImageExporter::Render(const DesktopSnapshot& snapshot, const RECT& selectio
           memcpy(output, source, 4 * sizeof(uint16_t));
         } else {
           const auto linear = [](float v) { return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f); };
-          output[0] = FloatToHalf(linear(finalPixel[2] / 255.0f));
-          output[1] = FloatToHalf(linear(finalPixel[1] / 255.0f));
-          output[2] = FloatToHalf(linear(finalPixel[0] / 255.0f));
-          output[3] = FloatToHalf(finalPixel[3] / 255.0f);
+          output[0] = FloatToHalf(linear(OnWhite(finalPixel, 2) / 255.0f));
+          output[1] = FloatToHalf(linear(OnWhite(finalPixel, 1) / 255.0f));
+          output[2] = FloatToHalf(linear(OnWhite(finalPixel, 0) / 255.0f));
+          output[3] = FloatToHalf(1.0f);
         }
       }
     }
@@ -425,13 +458,18 @@ bool ImageExporter::Save(const RenderedImage& image, const std::filesystem::path
   SYSTEMTIME time{}; GetLocalTime(&time);
   std::wstring filename = MakeFilename(filenameTemplate, time);
   if (std::filesystem::path(filename).extension().empty()) filename += L".jpg";
+  // Window shadows need a lossless alpha channel. HDR keeps its gain map.
+  if (image.transparentWindow && !image.hasHdr)
+    filename = std::filesystem::path(filename).replace_extension(L".png").wstring();
+  else if (image.hasHdr && _wcsicmp(std::filesystem::path(filename).extension().c_str(), L".png") == 0)
+    filename = std::filesystem::path(filename).replace_extension(L".jpg").wstring();
   savedPath = directory / filename;
   for (int suffix = 1; std::filesystem::exists(savedPath); ++suffix) {
     const std::filesystem::path base(filename);
     savedPath = directory / (base.stem().wstring() + L"_" + std::to_wstring(suffix) + base.extension().wstring());
   }
   if (image.hasHdr) return SaveUltraHdr(image, savedPath, jpegQuality, error);
-  return SaveJpegWic(image, savedPath, jpegQuality, error);
+  return SaveWic(image, savedPath, jpegQuality, error);
 }
 
 std::wstring ImageExporter::MakeFilename(std::wstring_view filenameTemplate, const SYSTEMTIME& time) {
@@ -451,19 +489,21 @@ std::wstring ImageExporter::MakeFilename(std::wstring_view filenameTemplate, con
   return output.empty() ? L"RC-ScreenShot.jpg" : output;
 }
 
-bool ImageExporter::SaveJpegWic(const RenderedImage& image, const std::filesystem::path& path,
+bool ImageExporter::SaveWic(const RenderedImage& image, const std::filesystem::path& path,
                                 int quality, std::wstring& error) const {
   const auto temporary = path.wstring() + L".tmp";
   ComPtr<IStream> stream;
   HRESULT hr = SHCreateStreamOnFileEx(temporary.c_str(), STGM_CREATE | STGM_WRITE | STGM_SHARE_EXCLUSIVE,
                                       FILE_ATTRIBUTE_NORMAL, TRUE, nullptr, &stream);
-  if (FAILED(hr)) { error = L"无法创建 JPEG 文件：" + HResultMessage(hr); return false; }
-  if (!EncodeWicToStream(image, GUID_ContainerFormatJpeg, stream.Get(), quality / 100.0f, error)) {
+  if (FAILED(hr)) { error = L"无法创建图像文件：" + HResultMessage(hr); return false; }
+  const bool png = _wcsicmp(path.extension().c_str(), L".png") == 0;
+  if (!EncodeWicToStream(image, png ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg,
+                         stream.Get(), quality / 100.0f, error)) {
     stream.Reset(); DeleteFileW(temporary.c_str()); return false;
   }
   stream.Reset();
   if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    DeleteFileW(temporary.c_str()); error = L"提交 JPEG 文件失败。"; return false;
+    DeleteFileW(temporary.c_str()); error = L"提交图像文件失败。"; return false;
   }
   return true;
 }
@@ -476,7 +516,7 @@ bool ImageExporter::SaveUltraHdr(const RenderedImage& image, const std::filesyst
     for (int x = 0; x < image.width; ++x) {
       const uint8_t* source = image.bgra.data() + static_cast<size_t>(y * image.stride + x * 4);
       uint8_t* dest = rgba.data() + static_cast<size_t>((y * image.width + x) * 4);
-      dest[0] = source[2]; dest[1] = source[1]; dest[2] = source[0]; dest[3] = source[3];
+      dest[0] = OnWhite(source, 2); dest[1] = OnWhite(source, 1); dest[2] = OnWhite(source, 0); dest[3] = 255;
     }
   }
   uhdr_raw_image_t hdr{};

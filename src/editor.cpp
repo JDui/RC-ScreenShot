@@ -52,8 +52,8 @@ const EditCommand* EditorDocument::At(size_t index) const {
 }
 
 void EditorDocument::Translate(float dx, float dy) {
-  for (size_t index = 0; index < cursor_; ++index) {
-    EditCommand& command = commands_[index];
+  if (dx == 0 && dy == 0) return;
+  for (EditCommand& command : commands_) {
     if (auto* pen = std::get_if<PenCommand>(&command)) {
       for (PointF& point : pen->points) { point.x += dx; point.y += dy; }
     } else if (auto* shape = std::get_if<ShapeCommand>(&command)) {

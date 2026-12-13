@@ -1,8 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none">
-  <rect x=".75" y=".75" width="22.5" height="22.5" rx="5.5" fill="#1C242F"/>
-  <rect x=".95" y=".95" width="22.1" height="22.1" rx="5.3" stroke="#4A5D78" stroke-opacity=".9" stroke-width=".45"/>
-
-  <path d="M5 3.8h8.4l2.7 2.7v13.2H5V3.8Z" fill="#24364E" fill-opacity=".9" stroke="#F0F6FF" stroke-width="1.15" stroke-linejoin="round"/>
-  <path d="M13.4 3.8v2.7h2.7M7.5 9.4h5.3M7.5 12.4h5.6M7.5 15.4h3.8" stroke="#CBDAEE" stroke-width=".95" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M19.3 6.4v9.1m-2.6-2.6 2.6 2.6 2.6-2.6" stroke="#87BFFF" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <title>长截图</title>
+  <path d="M8 21H6l-1-1V4l1-1h9l4 4v13l-1 1h-2M15 3v4h4" stroke-width="1.6"/>
+  <path d="M12 16v5m-2.5-2.5L12 21l2.5-2.5"/>
+  <path d="M8.5 8.5h7m-7 2.5h7m-7 2.5h7" stroke="#78D4FF" stroke-width="1.35"/>
 </svg>

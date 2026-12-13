@@ -12,6 +12,7 @@ struct RenderedImage {
   std::vector<uint8_t> bgra;
   std::vector<uint16_t> hdrRgba;
   bool hasHdr = false;
+  bool transparentWindow = false;
   float peakLuminanceNits = 203.0f;
 };
 
@@ -28,7 +29,7 @@ class ImageExporter {
   static std::wstring MakeFilename(std::wstring_view filenameTemplate, const SYSTEMTIME& time);
 
  private:
-  bool SaveJpegWic(const RenderedImage& image, const std::filesystem::path& path,
+  bool SaveWic(const RenderedImage& image, const std::filesystem::path& path,
                    int quality, std::wstring& error) const;
   bool SaveUltraHdr(const RenderedImage& image, const std::filesystem::path& path,
                     int quality, std::wstring& error) const;

@@ -145,7 +145,7 @@ int wmain() {
     DumpRegion("entry-closeup", frame, kWidth, kHeight,
                entry.left - 8, entry.top - 2, entry.right + 8, entry.bottom + 2, 1, 1);
     DumpRegion("utility-closeup", frame, kWidth, kHeight,
-               bar.right - 76, bar.top - 2, bar.right + 4, bar.top + 30, 1, 1);
+               bar.right - 76, bar.top - 2, bar.right + 4, bar.bottom + 2, 1, 1);
   }
   // Click the long-capture entry (rainbow button) and dump the direction bar.
   const RECT entry = overlay.ToolbarLongEntryRectForTest();
@@ -158,7 +158,7 @@ int wmain() {
   {
     const RECT bar = overlay.ToolbarRectForTest();
     DumpRegion("directions-closeup", frame, kWidth, kHeight,
-               bar.left - 8, bar.top + 33, bar.right + 8, bar.bottom + 2, 1, 1);
+               bar.left - 8, bar.top - 2, bar.right + 8, bar.bottom + 2, 1, 1);
   }
   Pump();
   return 0;

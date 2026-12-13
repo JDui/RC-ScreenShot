@@ -92,6 +92,18 @@ void TestHotkeys() {
   CHECK(rc::ParseHotkeyText(L"Ctrl+Shift+A", key));
   CHECK(key.virtualKey == 'A');
   CHECK(!rc::ParseHotkeyText(L"JustSomeKey", key));
+  CHECK(!rc::ParseHotkeyText(L"Ctrl+", key));
+  CHECK(!rc::ParseHotkeyText(L"Ctrl", key));
+  CHECK(!rc::ParseHotkeyText(L"A", key));
+  CHECK(rc::ParseHotkeyText(L"`", key) && key.virtualKey == VK_OEM_3);
+  CHECK(rc::ParseHotkeyText(L"Alt+~", key) && rc::FormatHotkey(key) == L"Alt+Shift+`");
+  CHECK(rc::ParseHotkeyText(L"Ctrl++", key) && rc::FormatHotkey(key) == L"Ctrl+Shift+=");
+  for (UINT vk : {VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
+                  VK_OEM_PLUS, VK_OEM_MINUS, VK_OEM_COMMA, VK_OEM_PERIOD}) {
+    const rc::HotkeySetting symbol{MOD_CONTROL | MOD_NOREPEAT, vk, true};
+    CHECK(rc::ParseHotkeyText(rc::FormatHotkey(symbol), key));
+    CHECK(key.virtualKey == vk && key.modifiers == symbol.modifiers);
+  }
 }
 
 void TestConfigRoundTrip() {
@@ -299,6 +311,31 @@ void TestExportUsesFrameAsShadow() {
     if (image.bgra[i + 2] > 180 && image.bgra[i + 1] < 80 && image.bgra[i] < 80) ++redPixels;
   }
   CHECK(redPixels == 0);
+
+  config.frameEnabled = false;
+  config.windowShadow = true;
+  rc::ImageExporter exporter;
+  CHECK(exporter.Render(snapshot, snapshot.virtualBounds, {}, config, true, image, error));
+  CHECK(image.transparentWindow);
+  const auto alpha = [&](int x, int y) { return image.bgra[y * image.stride + x * 4 + 3]; };
+  CHECK(alpha(0, 0) == 0 && alpha(34, 18) == 255);
+  CHECK(alpha(34, 17) > 0 && alpha(34, 17) < alpha(34, 38) && alpha(34, 38) < 128);
+  for (int y = 39; y < image.height; ++y) CHECK(alpha(34, y) <= alpha(34, y - 1));
+  CHECK(alpha(34, image.height - 1) == 0);
+  const auto dir = std::filesystem::temp_directory_path() /
+      (L"rc-shadow-" + std::to_wstring(GetCurrentProcessId()));
+  std::filesystem::path saved;
+  CHECK(exporter.Save(image, dir, L"window.jpg", 90, saved, error));
+  CHECK(saved.extension() == L".png");
+  int w = 0, h = 0;
+  std::vector<uint8_t> decoded;
+  CHECK(LoadBgra(saved, decoded, w, h));
+  CHECK(decoded == image.bgra);
+  std::filesystem::remove(saved);
+  std::filesystem::remove(dir);
+  config.windowShadow = false;
+  CHECK(exporter.Render(snapshot, snapshot.virtualBounds, {}, config, true, image, error));
+  CHECK(!image.transparentWindow && image.width == 32 && image.height == 20);
 }
 
 void TestMosaic() {
@@ -572,7 +609,7 @@ void TestUnitDetectionRejectsFalseGrid() {
   drawRect(40, 40, 220, 180);
   drawRect(250, 30, 300, 80);
   // A short separator/text-like mark must not split the surrounding panel.
-  for (int x = 80; x <= 155; ++x) {
+  for (int x = 50; x <= 210; ++x) {
     uint8_t* pixel = image.data() + static_cast<size_t>(110 * stride + x * 4);
     pixel[0] = pixel[1] = pixel[2] = 10;
   }
@@ -582,6 +619,7 @@ void TestUnitDetectionRejectsFalseGrid() {
   const auto chain = detector.CandidatesAt(candidates, {190, 150});
   CHECK(!chain.empty());
   const RECT selected = candidates[chain.front()].bounds;
+  CHECK(selected.left >= 37 && selected.top >= 37);
   CHECK(selected.left <= 45 && selected.top <= 45);
   CHECK(selected.right >= 215 && selected.bottom >= 175);
   const auto smallChain = detector.CandidatesAt(candidates, {275, 55});
@@ -608,6 +646,11 @@ void TestUnitDetectionAsymmetricGridOuterBounds() {
   const auto candidates = detector.Detect(image, width, height, stride);
   const auto chain = detector.CandidatesAt(candidates, {100, 80});
   CHECK(!chain.empty());
+  if (!chain.empty()) {
+    const RECT cell = candidates[chain.front()].bounds;
+    CHECK(std::abs(cell.left - 40) <= 2 && std::abs(cell.right - 180) <= 2);
+    CHECK(std::abs(cell.top - 35) <= 2 && std::abs(cell.bottom - 120) <= 2);
+  }
   CHECK(std::any_of(chain.begin(), chain.end(), [&](size_t index) {
     const RECT& r = candidates[index].bounds;
     return r.left <= 45 && r.top <= 40 && r.right >= 455 && r.bottom >= 295;

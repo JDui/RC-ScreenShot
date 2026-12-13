@@ -71,7 +71,7 @@ class CaptureOverlay {
   enum class LongPreviewStage { View, Crop, Annotate };
   enum class LongPreviewDrag {
     None, CropMove, CropL, CropR, CropT, CropB, CropTL, CropTR, CropBL, CropBR,
-    Annotate, CommandAdjust
+    Annotate
   };
   static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
   LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
@@ -101,7 +101,10 @@ class CaptureOverlay {
   void ContinueSelection(POINT point);
   void EndSelection(POINT point);
   void BeginEditGesture(POINT point);
+  void StartDrawing(PointF local);
   void ContinueEditGesture(POINT point);
+  void CancelEditGesture();
+  void SetAdjustedSelection(const RECT& next);
   void EndEditGesture(POINT point);
   void RefreshShapeConstraint();
   void SelectTool(Tool tool);
@@ -177,16 +180,13 @@ class CaptureOverlay {
   void SendScrollWheel();
   void FinishScrollCapture();
   void CancelScrollCapture();
-  // Post-capture long-screenshot review: the standard toolbar stays in place
-  // but its tool row swaps to long-capture editing (crop, pattern tools,
-  // clipboard/save), with a zoom slider and wheel scrolling over the image.
+  // Stitched review shares the editor toolbar, replacing long capture with crop.
   void EnterLongPreview();
   void ExitLongPreviewToBar();
   void DrawLongPreview();
   void AdvanceLongPreviewAnimation();
   void BeginLongPreviewStage(LongPreviewStage stage);
   void DrawLongPreviewGlyph(int kind, const D2D1_RECT_F& rect);
-  void DrawLongToolbar();
   D2D1_RECT_F LongPreviewViewportRect() const;
   RECT ResolveLongPreviewMonitorRect() const;
   // Bounds of the monitor the cursor currently sits on, in snapshot-local
@@ -199,8 +199,6 @@ class CaptureOverlay {
   void DrawLongPreviewCommands();
   // Shared annotation renderer for the 1:1 view and the minimap (image coords).
   void DrawLongCommandsTransformed(D2D1_POINT_2F origin, float scale);
-  RECT LongToolbarButtonRect(int index) const;
-  bool HitLongToolbarButton(int index, POINT point) const;
   void DrawLongPreviewThumb();
   RECT LongPreviewThumbRect() const;
   float LongThumbScale() const;
@@ -210,7 +208,6 @@ class CaptureOverlay {
   void LongThumbDrag(POINT point);
   std::optional<size_t> HitLongCommand(PointF image, Tool toolFilter) const;
   SelectionAdjustment HitLongCommandAdjustment(PointF image) const;
-  void ContinueLongCommandAdjustment(POINT point);
   void DrawLongCommandHandles();
   LongPreviewDrag HitLongCropAdjustment(PointF image, float tolerance) const;
   void DrawLongCropOverlay(float stage = 1.0f);
@@ -254,6 +251,7 @@ class CaptureOverlay {
   void FinishUnitDetectionMessage();
   const DesktopSnapshot& ActiveSnapshot() const;
   DesktopSnapshot& ActiveSnapshot();
+  void DrawModeHint();
   void DrawTooltip();
   void LogFrameError(HRESULT hr) const;
   void LogFrameErrorAt(HRESULT hr, UINT64 stage, UINT64 tag1, UINT64 tag2) const;
@@ -266,7 +264,7 @@ class CaptureOverlay {
                 DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL);
   std::optional<Tool> HitTestTool(POINT point) const;
   enum class PropertyAction {
-    SizeDown, SizeUp, Color, Opacity, FillColor, FillOpacity, FillToggle,
+    Size, Color, Opacity, FillColor, FillOpacity, FillToggle,
     MosaicStyle, MosaicStrength, MosaicFeather, FrameToggle, TextOrientation, TextShadow
   };
   struct PropertyButton {
@@ -280,10 +278,16 @@ class CaptureOverlay {
   std::vector<PropertyButton> PropertyButtons() const;
   std::optional<PropertyAction> HitTestProperty(POINT point) const;
   void ActivateProperty(PropertyAction action);
-  void SetOpacityFromSlider(POINT point, const RECT& slider);
-  void SetFillOpacityFromSlider(POINT point, const RECT& slider);
-  void SetMosaicStrengthFromSlider(POINT point, const RECT& slider);
-  void SetMosaicFeatherFromSlider(POINT point, const RECT& slider);
+  struct SliderRange {
+    float min, max;
+    bool logarithmic;
+    float ToRatio(float value) const;
+    float FromRatio(float ratio) const;
+  };
+  SliderRange RangeFor(PropertyAction action) const;
+  void DrawSlider(PropertyAction action, const RECT& rect);
+  bool BeginSlider(POINT point);
+  void UpdateSlider(POINT point);
   bool HitCopy(POINT point) const;
   bool HitSave(POINT point) const;
   PointF ToSelectionPoint(POINT point) const;
@@ -312,7 +316,6 @@ class CaptureOverlay {
   void SetActiveMosaicFeather(float value);
   bool HasSizeControl() const;
   RECT SizeSliderRect() const;
-  void SetSizeFromSlider(POINT point);
   std::optional<size_t> HitTestColorPreset(POINT point) const;
   void SetActivePresetColor(size_t index);
   void ShowEditorContextMenu(POINT point);
@@ -336,7 +339,6 @@ class CaptureOverlay {
   RECT ToolbarToolRect(size_t index) const;
   RECT ToolbarCopyRect() const;
   RECT ToolbarSaveRect() const;
-  RECT LongBarActionRect(int column) const;  // long-review bar bottom row: 0 copy, 1 save
   RECT ToolbarMoreColorRect() const;
   RECT ToolbarPresetRect(size_t index) const;
   RECT ToolbarFillPresetRect(size_t index) const;
@@ -404,11 +406,22 @@ class CaptureOverlay {
   Tool tool_ = Tool::Pen;
   bool selecting_ = false;
   bool editing_ = false;
-  bool drawing_ = false;
-  bool sizeSliderDragging_ = false;
+  bool drawing_ = false;  // includes the pending click before the drag threshold
+  bool dragStarted_ = false;
+  RECT sliderBounds_{};
   std::optional<PropertyAction> propertySliderDragging_;
   bool toolbarDragging_ = false;
+  bool toolbarClick_ = false;
   bool toolbarPositionSet_ = false;
+  struct ToolbarState {
+    bool positioned;
+    POINT position;
+    Tool tool;
+  };
+  ToolbarState editorToolbar_{};
+  ToolbarState captureToolbar_{};
+  void SaveToolbar(ToolbarState& state);
+  void RestoreToolbar(const ToolbarState& state);
   bool settingPreview_ = false;
   POINT settingPreviewPoint_{};
   bool windowSelection_ = false;
@@ -466,6 +479,7 @@ class CaptureOverlay {
   std::optional<CaptureCompletion> pendingCompletion_;
   std::vector<RECT> hoverUnitRects_;
   size_t hoverUnitIndex_ = 0;
+  bool unitLevelPinned_ = false;
 
   struct ToolButton { Tool tool; };
   const std::array<ToolButton, 9> toolButtons_{{
@@ -535,7 +549,6 @@ class CaptureOverlay {
   LongPreviewDrag longPreviewDrag_ = LongPreviewDrag::None;
   bool longCropOnThumb_ = false;        // crop drag started on the minimap
   PointF longPreviewDragStart_{};     // gesture anchor in image coordinates
-  Tool longPreviewTool_ = Tool::Pen;
   std::vector<ComPtr<ID2D1Bitmap>> longPreviewTiles_;  // vertical chunks
   int longPreviewTileRows_ = 0;
   std::vector<uint8_t> longMosaicBase_;   // pristine pixels captured before mosaic bakes

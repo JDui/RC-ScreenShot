@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <title>直线</title>
+  <path d="M6 18 18 6"/>
+  <g fill="#78D4FF" stroke-width="1.2">
+    <circle cx="5" cy="19" r="2.15"/>
+    <circle cx="19" cy="5" r="2.15"/>
+  </g>
+</svg>

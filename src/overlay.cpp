@@ -53,8 +53,6 @@ constexpr int kScrollPreviewRows = 2048;
 // Preview float window (post-capture) layout constants.
 constexpr UINT kLongPreviewAnimMs = 260;        // entrance/transition duration
 constexpr UINT kLongPreviewStageMs = 220;       // View/Crop/Annotate switch duration
-constexpr int kLongPreviewToolSize = 36;        // icon-only buttons on the long bar
-constexpr int kLongPreviewToolGap = 5;
 // Backdrop dim behind the review float window.  The top/bottom edge feather
 // fades to exactly this alpha so the image melts into the backdrop instead of
 // ending on a hard border, so the two must stay in lockstep.
@@ -67,37 +65,18 @@ constexpr float kLongPreviewFeather = 0.01f;
 constexpr float kLongPreviewWheelStep = 0.16f;  // viewport height scrolled per wheel notch
 constexpr int kLongPreviewThumbMaxWidth = 140;  // minimap width
 constexpr int kLongPreviewThumbMargin = 18;     // gap to the viewport edge
-// Tool grid of the long-review bar: crop first, then the pattern tools of the
-// normal bar (no Select -- annotations are still adjusted by clicking them
-// with the matching tool active).  Shared by drawing, hit-testing and
-// tooltips.  The bar itself is a compact two-row palette (see
-// kLongBarWidth/kLongBarHeight) docked near the right edge of the screen.
-constexpr std::array<Tool, 7> kLongPreviewTools{
-    {Tool::Pen, Tool::Rectangle, Tool::Ellipse, Tool::Line, Tool::Arrow,
-     Tool::MosaicBrush, Tool::MosaicRectangle}};
-// Dedicated top strip shared by every bar (except the capturing bar): the two
-// half-cell utility buttons -- gray back, red close -- live in their own layer
-// above all bar content, so no bar row can ever cover or collide with them.
-constexpr int kBarUtilityStrip = 26;
-constexpr int kUtilityButtonSize = 18;  // half of a 36px tool cell
-constexpr int kUtilityButtonGap = 4;
-constexpr int kUtilityEdge = 8;
-// Long-review bar layout: two rows of five 36px buttons.  The eight tool
-// buttons (crop + 7 tools) fill row 0 and the first three cells of row 1;
-// copy/save (or cancel/apply while a crop is pending) take the last two cells.
-constexpr int kLongBarButtonsPerRow = 5;
-constexpr int kLongBarWidth =
-    12 * 2 + kLongBarButtonsPerRow * kLongPreviewToolSize +
-    (kLongBarButtonsPerRow - 1) * kLongPreviewToolGap;
-constexpr int kLongBarHeight =
-    kBarUtilityStrip + 12 * 2 + 2 * kLongPreviewToolSize + kLongPreviewToolGap;
+// Utility actions share the main row, separated from Save by a gutter.
+constexpr int kUtilityButtonSize = 20;
+constexpr int kUtilityButtonGap = 6;
+constexpr int kUtilityEdge = 9;
+constexpr int kUtilityWidth = kUtilityEdge + kUtilityButtonSize * 2 + kUtilityButtonGap + 10;
 // Debounce for restoring the committed frame after hovering a thumbnail.
 // A quick pass across the gaps between thumbnails stays on the previewed
 // frame; only a genuine pause (or leaving the panel) snaps back.
 constexpr UINT kSnapshotRestoreDelayMs = 180;
-constexpr UINT kUiaDebounceDelayMs = 140;
+constexpr UINT kUiaDebounceDelayMs = 55;
 constexpr UINT kUiaQueryTimeoutMs = 240;
-constexpr float kHoverAnimationSeconds = 0.14f;
+constexpr float kHoverAnimationSeconds = 0.09f;
 constexpr UINT kUnitDetectionFinishedMessage = WM_APP + 0x431;
 constexpr UINT kWindowEnumerationFinishedMessage = WM_APP + 0x432;
 constexpr UINT kUiaQueryFinishedMessage = WM_APP + 0x433;
@@ -108,26 +87,23 @@ constexpr int kSnapshotThumbGap = 7;
 // Thumbnail reveal is intentionally staggered, but capped so a 30-frame burst
 // still becomes visible within the single expand transition.
 constexpr float kSnapshotStaggerProgress = 0.055f;
-constexpr int kToolbarMargin = 8;
-constexpr int kToolbarSelectHeight = kBarUtilityStrip + 54;
-constexpr int kToolbarEditHeight = kBarUtilityStrip + 138;
-constexpr int kToolbarWidth = 620;
-// Compact bar used by the long-capture direction buttons and, while
-// capturing, the finish/cancel pair.
-constexpr int kToolbarLongWidth = 360;
-constexpr int kToolbarLongWide = 54;   // 1.5x the square tool size
-constexpr int kToolbarLongFinish = 72; // 2x the square tool size
-constexpr int kToolbarToolSize = 36;
-constexpr int kToolbarToolGap = 5;
-constexpr int kToolbarActionSize = 40;
-constexpr int kToolbarSecondaryTop = kBarUtilityStrip + 52;
-constexpr int kToolbarSecondaryHeight = 36;
-constexpr int kToolbarPropertyTop = kBarUtilityStrip + 94;
-constexpr int kToolbarPresetStart = 210;
-constexpr int kToolbarPresetStep = 22;
+constexpr int kToolbarMargin = 6;
+constexpr int kToolbarToolSize = 30;
+constexpr int kToolbarToolGap = 6;
+constexpr int kToolbarActionSize = 32;
+constexpr int kToolbarSelectHeight = kToolbarToolSize + 2 * kToolbarMargin;
+constexpr int kToolbarWidth = 532;
+constexpr int kToolbarLongWidth = 320;
+constexpr int kToolbarLongWide = 45;
+constexpr int kToolbarLongFinish = 60;
+constexpr int kToolbarSecondaryTop = kToolbarSelectHeight;
+constexpr int kToolbarSecondaryHeight = 28;
+constexpr int kToolbarPropertyTop = kToolbarSecondaryTop + kToolbarSecondaryHeight + kToolbarToolGap;
+constexpr int kToolbarEditHeight = kToolbarPropertyTop + kToolbarSecondaryHeight + kToolbarMargin;
+constexpr int kSwatchGap = 4;
+constexpr int kToolbarPresetStep = 20;
 constexpr int kToolbarPresetSize = 20;
-constexpr int kToolbarPropertyGap = 5;
-constexpr int kToolbarPropertySize = 36;
+constexpr int kToolbarPropertyGap = 6;
 constexpr int kToolbarPillWidth = 54;
 constexpr std::wstring_view kTextPlaceholder = L"输入文字";
 
@@ -440,9 +416,11 @@ void TransformCommand(EditCommand& command, const RectF& before, const RectF& af
 
 bool CommandMatchesTool(const EditCommand& command, Tool tool) {
   if (tool == Tool::Select) return true;
-  // Freehand tools always draw new strokes. Existing strokes are picked only
-  // by Select, including when returning with a command already selected.
-  if (tool == Tool::Pen || tool == Tool::MosaicBrush) return false;
+  if (tool == Tool::Pen) return std::holds_alternative<PenCommand>(command);
+  if (tool == Tool::MosaicBrush) {
+    const auto* mosaic = std::get_if<MosaicCommand>(&command);
+    return mosaic && mosaic->brush;
+  }
   if (tool == Tool::Text) return std::holds_alternative<TextCommand>(command);
   if (tool == Tool::MosaicRectangle) {
     const auto* mosaic = std::get_if<MosaicCommand>(&command);
@@ -586,6 +564,7 @@ bool CaptureOverlay::Show(std::wstring& error) {
                           snapshot_.width, snapshot_.height, nullptr, nullptr, instance_, this);
   if (!hwnd_) { error = L"创建截图覆盖层失败：" + HResultMessage(HRESULT_FROM_WIN32(GetLastError())); return false; }
   if (!CreateDeviceResources()) { error = L"初始化截图覆盖层图形资源失败。"; return false; }
+  if (GetCursorPos(&currentPoint_)) ScreenToClient(hwnd_, &currentPoint_);
   ShowWindow(hwnd_, SW_SHOW);
   SetForegroundWindow(hwnd_);
   SetFocus(hwnd_);
@@ -667,7 +646,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
       else if (wParam == kSnapshotRestoreTimer) {
         KillTimer(hwnd_, kSnapshotRestoreTimer);
         snapshotRestorePending_ = false;
-        RestoreHoverSnapshot(false);
+        RestoreHoverSnapshot(true);
       }
       else if (wParam == kSnapshotAnimationTimer && snapshotsAnimating_) {
         const float elapsed = std::chrono::duration<float>(std::chrono::steady_clock::now() - snapshotsAnimationStart_).count();
@@ -733,17 +712,8 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
           toolbarPosition_.y = toolbarPositionStart_.y + point.y - toolbarDragStart_.y;
         } else if (longThumbDragging_) {
           LongThumbDrag(point);
-        } else if (sizeSliderDragging_) {
-          SetSizeFromSlider(point);
         } else if (propertySliderDragging_) {
-          for (const PropertyButton& button : PropertyButtons()) {
-            if (button.action != *propertySliderDragging_ || !button.slider) continue;
-            if (button.action == PropertyAction::Opacity) SetOpacityFromSlider(point, button.rect);
-            else if (button.action == PropertyAction::FillOpacity) SetFillOpacityFromSlider(point, button.rect);
-            else if (button.action == PropertyAction::MosaicStrength) SetMosaicStrengthFromSlider(point, button.rect);
-            else if (button.action == PropertyAction::MosaicFeather) SetMosaicFeatherFromSlider(point, button.rect);
-            break;
-          }
+          UpdateSlider(point);
         } else {
           LongPreviewGestureMove(point);
         }
@@ -751,7 +721,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
       }
-      if (snapshots_.size() > 1) {
+      if (snapshots_.size() > 1 && GetCapture() != hwnd_) {
         TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd_, 0};
         TrackMouseEvent(&track);
         if (HitSnapshotIcon(point) || HitSnapshotPanel(point)) {
@@ -775,7 +745,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
           InvalidateRect(hwnd_, nullptr, FALSE);
           return 0;
         }
-        RestoreHoverSnapshot(false);
+        RestoreHoverSnapshot(true);
       }
       if (settingPreview_ && !selectedCommand_ && Contains(selection_, point)) {
         settingPreviewPoint_ = point;
@@ -789,16 +759,8 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
       if (Contains(selection_, point)) {
         lastCanvasPoint_ = point;
       }
-      if (sizeSliderDragging_) SetSizeFromSlider(point);
-      else if (editing_ && propertySliderDragging_) {
-        for (const PropertyButton& button : PropertyButtons()) {
-          if (button.action != *propertySliderDragging_ || !button.slider) continue;
-          if (button.action == PropertyAction::Opacity) SetOpacityFromSlider(point, button.rect);
-          else if (button.action == PropertyAction::FillOpacity) SetFillOpacityFromSlider(point, button.rect);
-          else if (button.action == PropertyAction::MosaicStrength) SetMosaicStrengthFromSlider(point, button.rect);
-          else if (button.action == PropertyAction::MosaicFeather) SetMosaicFeatherFromSlider(point, button.rect);
-          break;
-        }
+      if (propertySliderDragging_) {
+        UpdateSlider(point);
       } else if (selecting_) ContinueSelection(point);
       else if (drawing_) ContinueEditGesture(point);
       else UpdateHover(point);
@@ -808,6 +770,8 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
     case WM_LBUTTONDOWN: {
         SetFocus(hwnd_);
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        toolbarClick_ = editing_ && Contains(ToolbarRect(), point);
+        if (toolbarClick_) tooltipVisible_ = false;
         // The utility layer (gray back / red close) sits on top of every bar
         // and wins over any other bar interaction, including bar dragging.
         if (HitUtilityClose(point)) { Cancel(); return 0; }
@@ -852,7 +816,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
           }
           hoverSnapshot_.reset();
           hoverSnapshotPrevious_.reset();
-          SetActiveSnapshot(*thumb, true, false);
+          SetActiveSnapshot(*thumb, true, true);
           return 0;
         }
         if (HitSnapshotPanel(point)) return 0;
@@ -888,13 +852,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
           if (TryPositionTextCaret(point)) return 0;
           CommitTextInput();
         }
-        if (HasSizeControl() && Contains(SizeSliderRect(), point)) {
-          sizeSliderDragging_ = true;
-          BeginSettingPreview(point);
-          SetCapture(hwnd_);
-          SetSizeFromSlider(point);
-          return 0;
-        }
+        if (BeginSlider(point)) return 0;
         if (HitTestToolbarMoreColor(point)) {
           ChooseActiveColor();
           BeginSettingPreview(lastCanvasPoint_, true);
@@ -908,17 +866,6 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
         if (HitTestToolbarFillMoreColor(point)) {
           ChooseFillColor();
           BeginSettingPreview(lastCanvasPoint_, true);
-          return 0;
-        }
-        for (const PropertyButton& button : PropertyButtons()) {
-          if (!button.slider || !Contains(button.rect, point)) continue;
-          propertySliderDragging_ = button.action;
-          BeginSettingPreview(point);
-          SetCapture(hwnd_);
-          if (button.action == PropertyAction::Opacity) SetOpacityFromSlider(point, button.rect);
-          else if (button.action == PropertyAction::FillOpacity) SetFillOpacityFromSlider(point, button.rect);
-          else if (button.action == PropertyAction::MosaicStrength) SetMosaicStrengthFromSlider(point, button.rect);
-          else if (button.action == PropertyAction::MosaicFeather) SetMosaicFeatherFromSlider(point, button.rect);
           return 0;
         }
         if (auto preset = HitTestColorPreset(point)) {
@@ -965,25 +912,12 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
       }
-      if (sizeSliderDragging_) {
-        SetSizeFromSlider(point);
-        const bool rebuildLongMosaic = longPreview_ && ActiveMosaic();
-        sizeSliderDragging_ = false;
-        if (GetCapture() == hwnd_) ReleaseCapture();
-        EndSettingPreview();
-        if (rebuildLongMosaic) RebuildLongMosaicPixels();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return 0;
-      }
       if (propertySliderDragging_) {
-        const PropertyAction releasedProperty = *propertySliderDragging_;
+        UpdateSlider(point);
         propertySliderDragging_.reset();
         if (GetCapture() == hwnd_) ReleaseCapture();
         EndSettingPreview();
-        if (longPreview_ &&
-            (releasedProperty == PropertyAction::MosaicStrength ||
-             releasedProperty == PropertyAction::MosaicFeather) && ActiveMosaic())
-          RebuildLongMosaicPixels();
+        if (longPreview_ && ActiveMosaic()) RebuildLongMosaicPixels();
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
       }
@@ -996,16 +930,28 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
       return 0;
     }
     case WM_CAPTURECHANGED:
+      if (drawing_) CancelEditGesture();
       if (toolbarDragging_) toolbarDragging_ = false;
       if (longThumbDragging_) longThumbDragging_ = false;
-      if (sizeSliderDragging_) { sizeSliderDragging_ = false; EndSettingPreview(); }
-      if (propertySliderDragging_) { propertySliderDragging_.reset(); EndSettingPreview(); }
+      longPreviewDrag_ = LongPreviewDrag::None;
+      longCropOnThumb_ = false;
+      if (propertySliderDragging_) {
+        if (longPreview_ && ActiveMosaic()) RebuildLongMosaicPixels();
+        propertySliderDragging_.reset();
+        EndSettingPreview();
+      }
       InvalidateRect(hwnd_, nullptr, FALSE); return 0;
     case WM_MOUSELEAVE:
-      RestoreHoverSnapshot(false);
+      RestoreHoverSnapshot(true);
       InvalidateRect(hwnd_, nullptr, FALSE);
       return 0;
     case WM_LBUTTONDBLCLK: {
+      // Windows replaces a rapid second button-down with DBLCLK. Keep the
+      // second drag available, but never click through a changing toolbar.
+      const POINT down{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      if (!editing_ || toolbarClick_ || longCaptureMode_ || Contains(ToolbarRect(), down)) return 0;
+      if (!textEdit_ && tool_ != Tool::Text && tool_ != Tool::Select)
+        return HandleMessage(WM_LBUTTONDOWN, wParam, lParam);
       // While text editing is live, double-click selects the word/cluster at
       // the pointer instead of re-opening a committed command.
       if (textEdit_) {
@@ -1047,12 +993,14 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
       return 0;
     }
     case WM_RBUTTONUP:
+      if (drawing_ || toolbarDragging_ || propertySliderDragging_) return 0;
       if (editing_ && !longPreview_) {
         ShowEditorContextMenu({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
         return 0;
       }
       return 0;
     case WM_MOUSEWHEEL:
+      if (drawing_) return 0;
       if (longPreview_) {
         // Wheel scrolls the stitched image at 100% zoom.  Direction follows
         // the image-viewer convention (wheel down reveals the lower part of
@@ -1077,6 +1025,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
       if (!editing_ && mode_ == SelectionMode::Unit && !hoverUnitRects_.empty()) {
         if (GET_WHEEL_DELTA_WPARAM(wParam) > 0) hoverUnitIndex_ = std::min(hoverUnitIndex_ + 1, hoverUnitRects_.size() - 1);
         else if (hoverUnitIndex_) --hoverUnitIndex_;
+        unitLevelPinned_ = hoverUnitIndex_ != 0;
         SetHoverTarget(hoverUnitRects_[hoverUnitIndex_]);
         InvalidateRect(hwnd_, nullptr, FALSE);
       }
@@ -1086,6 +1035,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
       const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
       if (wParam == VK_SHIFT) { RefreshShapeConstraint(); return 0; }
       if (wParam == VK_ESCAPE) { HandleEscape(); return 0; }
+      if (drawing_ || propertySliderDragging_ || toolbarDragging_) return 0;
       if (scrollCapturing_) {
         // Enter ends the live preview and completes with the default action.
         if (wParam == VK_RETURN) FinishScrollCapture();
@@ -1532,21 +1482,54 @@ void CaptureOverlay::Paint() {
     DrawTooltip();
   }
   DrawSnapshotSwitcher();
+  // Space changes modes only before selection. Leave the crop and the
+  // editor unobstructed during drags and after the selection is committed.
+  if (!selecting_ && !editing_) DrawModeHint();
+  HRESULT hr = renderTarget_->EndDraw();
+  if (hr == D2DERR_RECREATE_TARGET) DiscardDeviceResources();
+  else if (FAILED(hr)) LogFrameError(hr);
+}
+
+void CaptureOverlay::DrawModeHint() {
   const wchar_t* modeName = mode_ == SelectionMode::Normal ? L"普通模式" : mode_ == SelectionMode::Window ? L"窗口模式" : L"单元模式";
   std::wstring status = std::wstring(L"空格切换  ·  ") + modeName;
   const bool waitingForUnits = mode_ == SelectionMode::Unit && !unitReady_;
   if (waitingForUnits) status += L"（正在分析区域…）";
-  if (mode_ == SelectionMode::Unit && !editing_ && !hoverUnitRects_.empty())
+  if (mode_ == SelectionMode::Unit && !hoverUnitRects_.empty())
     status += L"  ·  层级 " + std::to_wstring(hoverUnitIndex_ + 1) + L"/" +
               std::to_wstring(hoverUnitRects_.size()) + L"  滚轮切换 · 点边框选层";
-  // The mode-switch hint belongs to the screen the user is looking at: anchor
-  // it to the top-left of the ACTIVE monitor, not to a fixed virtual-desktop
-  // offset (which is the wrong display on multi-monitor setups).
-  const RECT activeMonitor = ActiveMonitorLocalRect();
-  const RECT statusRect{activeMonitor.left + 12, activeMonitor.top + 10,
-                        activeMonitor.left + (mode_ == SelectionMode::Unit && !hoverUnitRects_.empty()
-                            ? 640L : waitingForUnits ? 394L : 270L),
-                        activeMonitor.top + 50};
+  const RECT monitor = ActiveMonitorLocalRect();
+  constexpr LONG margin = 12, height = 34;
+  const LONG maxWidth = monitor.right - monitor.left - 2 * margin;
+  if (maxWidth < 160 || monitor.bottom - monitor.top < height + 2 * margin) return;
+  // Keep the full unit-mode instructions when space permits. Avoid wrapping
+  // long labels into the content on narrow or portrait displays.
+  const auto hintWidth = [](std::wstring_view label) {
+    LONG width = 26;
+    for (wchar_t c : label) width += c < 128 ? 9 : 15;
+    return width;
+  };
+  if (hintWidth(status) > maxWidth) status = std::wstring(L"空格切换  ·  ") + modeName;
+  const LONG width = std::min(maxWidth, hintWidth(status));
+  const LONG left = monitor.left + margin, right = monitor.right - margin - width;
+  const LONG top = monitor.top + margin, bottom = monitor.bottom - margin - height;
+  const RECT icon = snapshots_.size() > 1 ? SnapshotIconRect() : RECT{};
+  const RECT panel = snapshots_.size() > 1 && (snapshotsExpanded_ || snapshotsAnimationProgress_ > .01f)
+                         ? SnapshotPanelRect() : RECT{};
+  RECT statusRect{};
+  for (const POINT corner : {POINT{left, top}, POINT{right, top}, POINT{left, bottom}, POINT{right, bottom}}) {
+    const RECT candidate{corner.x, corner.y, corner.x + width, corner.y + height};
+    RECT safe = candidate, overlap{};
+    InflateRect(&safe, 28, 24);
+    if (Contains(safe, currentPoint_)) continue;
+    safe = candidate;
+    InflateRect(&safe, 8, 8);
+    if (IntersectRect(&overlap, &safe, &icon) || IntersectRect(&overlap, &safe, &panel) ||
+        IntersectRect(&overlap, &safe, &hoverTargetRect_) || IntersectRect(&overlap, &safe, &hoverRect_)) continue;
+    statusRect = candidate;
+    break;
+  }
+  if (!HasArea(statusRect)) return;
   ComPtr<ID2D1SolidColorBrush> statusShadow, statusBackground, statusBorder;
   renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.5f), &statusShadow);
   renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.025f, 0.055f, 0.09f, 0.92f), &statusBackground);
@@ -1558,16 +1541,10 @@ void CaptureOverlay::Paint() {
   renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(shadowRect), 8, 8), statusShadow.Get());
   renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(statusRect), 8, 8), statusBackground.Get());
   renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(ToD2D(statusRect), 8, 8), statusBorder.Get(), 1.5f);
-  DrawText(status,
-           D2D1::RectF(static_cast<float>(activeMonitor.left + 24),
-                       static_cast<float>(activeMonitor.top + 10),
-                       static_cast<float>(statusRect.right - 10),
-                       static_cast<float>(activeMonitor.top + 50)),
-           16, D2D1::ColorF(D2D1::ColorF::White), DWRITE_TEXT_ALIGNMENT_LEADING,
-           DWRITE_FONT_WEIGHT_SEMI_BOLD);
-  HRESULT hr = renderTarget_->EndDraw();
-  if (hr == D2DERR_RECREATE_TARGET) DiscardDeviceResources();
-  else if (FAILED(hr)) LogFrameError(hr);
+  RECT label = statusRect;
+  InflateRect(&label, -11, 0);
+  DrawText(status, ToD2D(label), 14, D2D1::ColorF(D2D1::ColorF::White),
+           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_FONT_WEIGHT_SEMI_BOLD);
 }
 
 RECT CaptureOverlay::SnapshotIconRect() const {
@@ -1842,7 +1819,7 @@ void CaptureOverlay::ResetUnitDetection() {
   ++uiaRequestGeneration_;
   uiaReady_ = false;
   uiaRestartPending_ = false;
-  hoverUnitRects_.clear();
+  hoverUnitRects_.clear(); unitLevelPinned_ = false;
   hoverUnitIndex_ = 0;
   hoverRect_ = {};
   hoverTargetRect_ = {};
@@ -1873,6 +1850,9 @@ void CaptureOverlay::FinishUnitDetectionMessage() {
     KillTimer(hwnd_, kUnitTimer);
     InvalidateRect(hwnd_, nullptr, FALSE);
   }
+  // Re-evaluate even if the mouse has stopped since entering unit mode.
+  if (mode_ == SelectionMode::Unit && unitReady_ && !unitDetectionSuppressed_ &&
+      !pendingSnapshotSwitch_ && !pendingCompletion_) UpdateHover(currentPoint_);
   if (pendingSnapshotSwitch_) {
     const PendingSnapshotSwitch request = *pendingSnapshotSwitch_;
     pendingSnapshotSwitch_.reset();
@@ -1993,6 +1973,10 @@ struct IconGrid {
   float unit = 0;
   float ox = 0;
   float oy = 0;
+  static IconGrid Toolbar(const D2D1_RECT_F& rect) {
+    const float x = (rect.left + rect.right) * .5f, y = (rect.top + rect.bottom) * .5f;
+    return For({x - 12, y - 12, x + 12, y + 12});
+  }
   static IconGrid For(const D2D1_RECT_F& rect) {
     const float width = rect.right - rect.left;
     const float height = rect.bottom - rect.top;
@@ -2320,6 +2304,8 @@ void CaptureOverlay::FinishWindowEnumerationMessage() {
   if (mode_ == SelectionMode::Unit && !editing_) {
     if (requestedUiaPoint_) BeginUiaQuery();
     UpdateHover(currentPoint_);
+  } else if (mode_ == SelectionMode::Window && !editing_) {
+    UpdateHover(currentPoint_);
   }
   if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -2380,8 +2366,12 @@ void CaptureOverlay::ScheduleUiaQuery(POINT point) {
     // deepest element. This prevents visual fallback from replacing UIA on
     // every tiny mouse movement.
     std::scoped_lock lock(unitMutex_);
-    if (uiaReady_ && uiaCandidates_.size() > 1 && Contains(uiaCandidates_.front().bounds, point))
-      return;
+    if (uiaReady_ && uiaCandidates_.size() > 1) {
+      const RECT leaf = uiaCandidates_.front().bounds;
+      // A pane may cover an entire page. Refresh when crossing its children.
+      if (Contains(leaf, point) && std::abs(uiaResultPoint_.x - point.x) < 12 &&
+          std::abs(uiaResultPoint_.y - point.y) < 12) return;
+    }
   }
   requestedUiaPoint_ = point;
   ++uiaRequestGeneration_;
@@ -2419,7 +2409,7 @@ void CaptureOverlay::BeginUiaQuery() {
     }
   }
   if (!rootWindow) {
-    UpdateHover(localPoint);
+    UpdateHover(currentPoint_);
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
     return;
   }
@@ -2605,24 +2595,54 @@ void CaptureOverlay::UpdateHover(POINT point) {
           if (!duplicate) chain.push_back(bounds);
         }
       };
-      // Merge semantic and visual boxes into one chain ordered strictly
-      // inner-to-outer by area.  The level numbering then no longer depends on
-      // which detector answered first, so chains cannot reorder while UIA and
-      // pixel results trickle in at different times.
+      // Prefer the UIA bounds for matching edges, and keep the pixel
+      // detector's desktop fallback from eclipsing the foreground window.
       std::vector<RECT> chain;
       if (uiaReady_)
         appendAtPoint(chain, uiaCandidates_, detector.CandidatesAt(uiaCandidates_, point));
-      if (unitReady_.load(std::memory_order_acquire))
-        appendAtPoint(chain, unitCandidates_, detector.CandidatesAt(unitCandidates_, point));
+      const RECT desktop{0, 0, snapshot_.width, snapshot_.height};
+      RECT windowBounds{};
+      for (const auto& window : windowCandidates_) {
+        const RECT local = ToLocal(window.bounds, snapshot_.virtualBounds);
+        if (Contains(local, point)) { IntersectRect(&windowBounds, &local, &desktop); break; }
+      }
+      if (unitReady_.load(std::memory_order_acquire)) {
+        auto indices = detector.CandidatesAt(unitCandidates_, point);
+        std::erase_if(indices, [&](size_t index) {
+          const RECT r = unitCandidates_[index].bounds;
+          if (EqualRect(&r, &desktop)) return true;
+          return HasArea(windowBounds) && (r.left < windowBounds.left - 4 || r.top < windowBounds.top - 4 ||
+              r.right > windowBounds.right + 4 || r.bottom > windowBounds.bottom + 4);
+        });
+        appendAtPoint(chain, unitCandidates_, indices);
+      }
+      if (HasArea(windowBounds)) {
+        const auto close = [&](RECT r) {
+          return std::abs(r.left - windowBounds.left) <= 3 && std::abs(r.right - windowBounds.right) <= 3 &&
+                 std::abs(r.top - windowBounds.top) <= 3 && std::abs(r.bottom - windowBounds.bottom) <= 3;
+        };
+        if (std::none_of(chain.begin(), chain.end(), close)) chain.push_back(windowBounds);
+      } else if (unitReady_ && chain.empty()) chain.push_back(desktop);
       const auto area = [](const RECT& rect) {
         return static_cast<int64_t>(rect.right - rect.left) * (rect.bottom - rect.top);
       };
-      std::sort(chain.begin(), chain.end(),
+      std::stable_sort(chain.begin(), chain.end(),
                 [&](const RECT& a, const RECT& b) { return area(a) < area(b); });
+      // A wheel step must expand the selection, never jump to a sibling.
+      size_t kept = 0;
+      for (const RECT r : chain) {
+        if (kept) {
+          const RECT inner = chain[kept - 1];
+          if (r.left > inner.left + 3 || r.top > inner.top + 3 ||
+              r.right < inner.right - 3 || r.bottom < inner.bottom - 3) continue;
+        }
+        chain[kept++] = r;
+      }
+      chain.resize(kept);
       // Anchor the wheel-selected level to the same box: when a small pointer
       // move grows or shrinks the chain, re-find the previous rect instead of
       // keeping the previous slot index (which may now be a different level).
-      if (hoverUnitIndex_ < hoverUnitRects_.size()) {
+      if (unitLevelPinned_ && hoverUnitIndex_ < hoverUnitRects_.size()) {
         const RECT anchor = hoverUnitRects_[hoverUnitIndex_];
         const auto found = std::find_if(chain.begin(), chain.end(), [&](const RECT& candidate) {
           return std::abs(candidate.left - anchor.left) <= 3 &&
@@ -2630,6 +2650,7 @@ void CaptureOverlay::UpdateHover(POINT point) {
                  std::abs(candidate.right - anchor.right) <= 3 &&
                  std::abs(candidate.bottom - anchor.bottom) <= 3;
         });
+        unitLevelPinned_ = found != chain.end();
         hoverUnitIndex_ = found == chain.end()
                               ? size_t{0}
                               : static_cast<size_t>(found - chain.begin());
@@ -2649,13 +2670,13 @@ void CaptureOverlay::CycleMode() {
   if (mode_ != SelectionMode::Unit) StopUiaQuery();
   hoverRect_ = {}; hoverTargetRect_ = {}; hoverAnimating_ = false;
   KillTimer(hwnd_, kHoverAnimationTimer);
-  hoverUnitRects_.clear(); hoverUnitIndex_ = 0;
+  hoverUnitRects_.clear(); unitLevelPinned_ = false; hoverUnitIndex_ = 0;
   UpdateHover(currentPoint_); InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void CaptureOverlay::BeginSelection(POINT point) {
   windowSelection_ = false;
-  if (mode_ == SelectionMode::Unit && !editing_ && !hoverUnitRects_.empty()) {
+  if (mode_ == SelectionMode::Unit && !hoverUnitRects_.empty()) {
     // Direct level picking: clicking a visible outline commits exactly that
     // level, without wheeling to it first.
     if (const std::optional<size_t> border = HitUnitLevelBorder(point)) {
@@ -2698,89 +2719,58 @@ void CaptureOverlay::EndSelection(POINT point) {
 }
 
 void CaptureOverlay::BeginEditGesture(POINT point) {
-  if (tool_ == Tool::Select) {
-    std::optional<size_t> hit = HitTestCommand(point);
-    if (HitTestCommandAdjustment(point) != SelectionAdjustment::None) hit = selectedCommand_;
-    if (hit) {
-      selectedCommand_ = *hit;
-      commandAdjustment_ = HitTestCommandAdjustment(point);
-      if (commandAdjustment_ == SelectionAdjustment::None) commandAdjustment_ = SelectionAdjustment::Move;
-      if (const EditCommand* command = document_.At(*selectedCommand_)) {
-        commandBeforeAdjust_ = *command;
-        selectedCommandBeforeBounds_ = CommandBounds(*command);
-        drawing_ = true;
-        dragStart_ = point;
-        currentPoint_ = point;
-        SetCapture(hwnd_);
-      }
+  const PointF local = longPreview_ ? LongPreviewToImage(point) : ToSelectionPoint(point);
+  const bool inside = longPreview_
+      ? Contains(RectF{0, 0, static_cast<float>(longCaptureResult_->width),
+                             static_cast<float>(longCaptureResult_->height)}, local)
+      : Contains(selection_, point);
+  const auto adjustment = longPreview_ ? HitLongCommandAdjustment(local) : HitTestCommandAdjustment(point);
+  std::optional<size_t> hit;
+  if (inside && (tool_ == Tool::Select || tool_ == Tool::Text))
+    hit = longPreview_ ? HitLongCommand(local, tool_) : HitTestCommand(point, tool_);
+  // Drawing tools may only grab an already selected object. Select is the
+  // explicit direct-manipulation mode, including moving the capture area.
+  commandAdjustment_ = adjustment;
+  if (tool_ == Tool::Select && adjustment == SelectionAdjustment::None && hit) {
+    selectedCommand_ = hit;
+    commandAdjustment_ = HitCommandAdjustment(local, longPreview_ ? LongPreviewScale() : 1.0f);
+    if (commandAdjustment_ == SelectionAdjustment::None) commandAdjustment_ = SelectionAdjustment::Move;
+  }
+  if (commandAdjustment_ != SelectionAdjustment::None) {
+    const auto* command = document_.At(*selectedCommand_);
+    commandBeforeAdjust_ = *command;
+    selectedCommandBeforeBounds_ = CommandBounds(*command);
+  } else {
+    if (!longPreview_) {
+      selectionAdjustment_ = tool_ == Tool::Select ? HitTestSelectionAdjustment(point)
+                                                   : HitTestSelectionHandle(point);
+    }
+    if (selectionAdjustment_ != SelectionAdjustment::None) {
+      selectionBeforeAdjust_ = selection_;
+    } else if (!inside || tool_ == Tool::Frame || tool_ == Tool::Select) {
+      selectedCommand_.reset();
+      InvalidateRect(hwnd_, nullptr, FALSE);
+      return;
+    } else if (tool_ == Tool::Text) {
+      selectedCommand_ = hit;
+      if (!hit && !textPlacementReleasePending_) BeginTextInput(point);
+      textPlacementReleasePending_ = false;
       InvalidateRect(hwnd_, nullptr, FALSE);
       return;
     }
-    selectedCommand_.reset();
-    commandAdjustment_ = SelectionAdjustment::None;
-    selectionAdjustment_ = HitTestSelectionAdjustment(point);
-    if (selectionAdjustment_ != SelectionAdjustment::None) {
-      drawing_ = true; dragStart_ = point; currentPoint_ = point;
-      selectionBeforeAdjust_ = selection_; SetCapture(hwnd_);
-    }
-    return;
   }
-  // Any tool can grab the selection border/handles directly so the region can
-  // be adjusted right after the box selection completes.  The Select tool
-  // keeps the wider zones that also allow moving from the interior.
-  const SelectionAdjustment selectionHandle = tool_ == Tool::Select
-      ? SelectionAdjustment::None
-      : HitTestSelectionHandle(point);
-  const EditCommand* selected = selectedCommand_ ? document_.At(*selectedCommand_) : nullptr;
-  const SelectionAdjustment commandHandle = selected && EndpointShape(selected) &&
-      CommandMatchesTool(*selected, tool_) ? HitTestCommandAdjustment(point) : SelectionAdjustment::None;
-  const bool endpointHandle = commandHandle == SelectionAdjustment::StartPoint ||
-                              commandHandle == SelectionAdjustment::EndPoint;
-  if (selectionHandle != SelectionAdjustment::None && !endpointHandle) {
-    selectionAdjustment_ = selectionHandle;
-    drawing_ = true; dragStart_ = point; currentPoint_ = point;
-    selectionBeforeAdjust_ = selection_; SetCapture(hwnd_);
-    return;
+  if (longPreview_) {
+    longPreviewDrag_ = LongPreviewDrag::Annotate;
+    longPreviewDragStart_ = local;
   }
-  if ((!Contains(selection_, point) && !endpointHandle) || tool_ == Tool::Frame) return;
-  const PointF local = ToSelectionPoint(point);
-  std::optional<size_t> hit = HitTestCommand(point, tool_);
-  if (selectedCommand_) {
-    if (selected && CommandMatchesTool(*selected, tool_) &&
-        HitTestCommandAdjustment(point) != SelectionAdjustment::None) hit = selectedCommand_;
-  }
-  if (tool_ == Tool::Text && textPlacementReleasePending_ && !hit) {
-    selectedCommand_.reset();
-    commandAdjustment_ = SelectionAdjustment::None;
-    commandBeforeAdjust_.reset();
-    textPlacementReleasePending_ = false;
-    InvalidateRect(hwnd_, nullptr, FALSE);
-    return;
-  }
-  if (hit) {
-    textPlacementReleasePending_ = false;
-    selectedCommand_ = *hit;
-    commandAdjustment_ = HitTestCommandAdjustment(point);
-    if (commandAdjustment_ == SelectionAdjustment::None) commandAdjustment_ = SelectionAdjustment::Move;
-    if (const EditCommand* command = document_.At(*selectedCommand_)) {
-      commandBeforeAdjust_ = *command;
-      selectedCommandBeforeBounds_ = CommandBounds(*command);
-      drawing_ = true;
-      dragStart_ = point;
-      currentPoint_ = point;
-      SetCapture(hwnd_);
-    }
-    InvalidateRect(hwnd_, nullptr, FALSE);
-    return;
-  }
-  selectedCommand_.reset();
-  commandAdjustment_ = SelectionAdjustment::None;
-  commandBeforeAdjust_.reset();
-  if (tool_ == Tool::Text) {
-    BeginTextInput(point);
-    return;
-  }
-  drawing_ = true; dragStart_ = point; currentPoint_ = point; SetCapture(hwnd_);
+  drawing_ = true;
+  dragStarted_ = false;
+  dragStart_ = currentPoint_ = point;
+  SetCapture(hwnd_);
+  InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void CaptureOverlay::StartDrawing(PointF local) {
   if (tool_ == Tool::Pen) {
     penLastSampleTime_ = std::chrono::steady_clock::now();
     penWidthScale_ = 1.0f;
@@ -2804,6 +2794,17 @@ void CaptureOverlay::BeginEditGesture(POINT point) {
 
 void CaptureOverlay::ContinueEditGesture(POINT point) {
   currentPoint_ = point;
+  const PointF start = longPreview_ ? longPreviewDragStart_ : ToSelectionPoint(dragStart_);
+  if (!dragStarted_) {
+    // Delay even the preview so a click can never flash a dot or change history.
+    if (std::abs(point.x - dragStart_.x) < std::max(3, GetSystemMetrics(SM_CXDRAG)) &&
+        std::abs(point.y - dragStart_.y) < std::max(3, GetSystemMetrics(SM_CYDRAG))) return;
+    dragStarted_ = true;
+    if (commandAdjustment_ == SelectionAdjustment::None) {
+      selectedCommand_.reset();
+      if (selectionAdjustment_ == SelectionAdjustment::None) StartDrawing(start);
+    }
+  }
   if (commandAdjustment_ != SelectionAdjustment::None) {
     ContinueCommandAdjustment(point);
     return;
@@ -2813,9 +2814,12 @@ void CaptureOverlay::ContinueEditGesture(POINT point) {
     return;
   }
   if (!previewCommand_) return;
-  PointF local = ToSelectionPoint(point);
-  local.x = std::clamp(local.x, 0.0f, static_cast<float>(selection_.right - selection_.left));
-  local.y = std::clamp(local.y, 0.0f, static_cast<float>(selection_.bottom - selection_.top));
+  PointF local = longPreview_ ? LongPreviewToImage(point) : ToSelectionPoint(point);
+  const RectF canvas{0, 0,
+      static_cast<float>(longPreview_ ? longCaptureResult_->width : selection_.right - selection_.left),
+      static_cast<float>(longPreview_ ? longCaptureResult_->height : selection_.bottom - selection_.top)};
+  local.x = std::clamp(local.x, 0.0f, canvas.right);
+  local.y = std::clamp(local.y, 0.0f, canvas.bottom);
   if (auto* pen = std::get_if<PenCommand>(&*previewCommand_)) {
     const float distance = pen->points.empty()
                                ? 0.0f
@@ -2832,31 +2836,66 @@ void CaptureOverlay::ContinueEditGesture(POINT point) {
       penLastSampleTime_ = now;
     }
   } else if (auto* shape = std::get_if<ShapeCommand>(&*previewCommand_)) {
-    shape->end = ConstrainShapeEnd(shape->kind, shape->start, local,
-        {0.0f, 0.0f, static_cast<float>(selection_.right - selection_.left),
-         static_cast<float>(selection_.bottom - selection_.top)},
+    shape->end = ConstrainShapeEnd(shape->kind, shape->start, local, canvas,
         (GetKeyState(VK_SHIFT) & 0x8000) != 0);
   } else if (auto* mosaic = std::get_if<MosaicCommand>(&*previewCommand_)) {
-    if (mosaic->brush) mosaic->points.push_back(local);
-    else mosaic->bounds = NormalizeRect({static_cast<float>(dragStart_.x - selection_.left), static_cast<float>(dragStart_.y - selection_.top)}, local);
+    if (mosaic->brush) {
+      const PointF last = mosaic->points.back();
+      if (last.x != local.x || last.y != local.y) mosaic->points.push_back(local);
+    } else mosaic->bounds = NormalizeRect(start, local);
   }
 }
 
+static bool HasDrawingExtent(const EditCommand& command) {
+  if (const auto* shape = std::get_if<ShapeCommand>(&command)) {
+    const float dx = std::abs(shape->start.x - shape->end.x);
+    const float dy = std::abs(shape->start.y - shape->end.y);
+    return EndpointShape(&command) ? std::hypot(dx, dy) >= 2 : dx >= 2 && dy >= 2;
+  }
+  if (const auto* pen = std::get_if<PenCommand>(&command)) return pen->points.size() > 1;
+  if (const auto* mosaic = std::get_if<MosaicCommand>(&command)) {
+    if (mosaic->brush) return mosaic->points.size() > 1;
+    return mosaic->bounds.right - mosaic->bounds.left >= 2 &&
+           mosaic->bounds.bottom - mosaic->bounds.top >= 2;
+  }
+  return false;
+}
+
 void CaptureOverlay::EndEditGesture(POINT point) {
-  ContinueEditGesture(point); drawing_ = false; ReleaseCapture();
-  if (commandAdjustment_ != SelectionAdjustment::None) {
-    commandAdjustment_ = SelectionAdjustment::None;
-    commandBeforeAdjust_.reset();
-    InvalidateRect(hwnd_, nullptr, FALSE);
-    return;
+  ContinueEditGesture(point);
+  if (!dragStarted_) {
+    // Clicks pick actual ink, not the empty interior of a hollow bounding box.
+    const auto hit = longPreview_ ? HitLongCommand(longPreviewDragStart_, tool_)
+                                  : HitTestCommand(dragStart_, tool_);
+    if (hit || commandAdjustment_ == SelectionAdjustment::None ||
+        commandAdjustment_ == SelectionAdjustment::Move) selectedCommand_ = hit;
+  } else if (previewCommand_ && HasDrawingExtent(*previewCommand_)) {
+    auto* mosaic = std::get_if<MosaicCommand>(&*previewCommand_);
+    if (longPreview_ && mosaic) CommitLongMosaic(*mosaic);
+    else document_.Add(std::move(*previewCommand_));
+  } else if (longPreview_ && commandBeforeAdjust_ &&
+             std::holds_alternative<MosaicCommand>(*commandBeforeAdjust_)) {
+    RebuildLongMosaicPixels();
   }
-  if (selectionAdjustment_ != SelectionAdjustment::None) {
-    selectionAdjustment_ = SelectionAdjustment::None;
-    InvalidateRect(hwnd_, nullptr, FALSE);
-    return;
-  }
-  if (previewCommand_) document_.Add(std::move(*previewCommand_));
-  previewCommand_.reset(); InvalidateRect(hwnd_, nullptr, FALSE);
+  drawing_ = false;
+  longPreviewDrag_ = LongPreviewDrag::None;
+  commandAdjustment_ = selectionAdjustment_ = SelectionAdjustment::None;
+  commandBeforeAdjust_.reset();
+  previewCommand_.reset();
+  if (GetCapture() == hwnd_) ReleaseCapture();
+  InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void CaptureOverlay::CancelEditGesture() {
+  if (commandBeforeAdjust_ && selectedCommand_) document_.Replace(*selectedCommand_, *commandBeforeAdjust_);
+  if (selectionAdjustment_ != SelectionAdjustment::None) SetAdjustedSelection(selectionBeforeAdjust_);
+  drawing_ = false;
+  longPreviewDrag_ = LongPreviewDrag::None;
+  previewCommand_.reset();
+  commandAdjustment_ = selectionAdjustment_ = SelectionAdjustment::None;
+  commandBeforeAdjust_.reset();
+  if (GetCapture() == hwnd_) ReleaseCapture();
+  InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void CaptureOverlay::RefreshShapeConstraint() {
@@ -2873,18 +2912,34 @@ void CaptureOverlay::SelectTool(Tool tool) {
   if (textEdit_) CommitTextInput();
   EndSettingPreview();
   textPlacementReleasePending_ = false;
+  tooltipVisible_ = false;
   tool_ = tool;
-  if (longPreview_) longPreviewTool_ = tool;
-  if (selectedCommand_) {
-    const EditCommand* command = document_.At(*selectedCommand_);
-    if (!command || !CommandMatchesTool(*command, tool_)) selectedCommand_.reset();
-  }
+  if (tool_ != Tool::Select) selectedCommand_.reset();
   commandAdjustment_ = SelectionAdjustment::None;
   commandBeforeAdjust_.reset();
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void CaptureOverlay::HandleEscape() {
+  if (drawing_) { CancelEditGesture(); return; }
+  if (longPreview_ && (longThumbDragging_ || longPreviewDrag_ != LongPreviewDrag::None)) {
+    if (longPreviewStage_ == LongPreviewStage::Crop) longCrop_ = longCropBefore_;
+    longThumbDragging_ = longCropOnThumb_ = false;
+    longPreviewDrag_ = LongPreviewDrag::None;
+    if (GetCapture() == hwnd_) ReleaseCapture();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    return;
+  }
+  if (toolbarDragging_ || propertySliderDragging_) {
+    if (toolbarDragging_) toolbarPosition_ = toolbarPositionStart_;
+    toolbarDragging_ = false;
+    if (propertySliderDragging_ && longPreview_ && ActiveMosaic()) RebuildLongMosaicPixels();
+    propertySliderDragging_.reset();
+    EndSettingPreview();
+    if (GetCapture() == hwnd_) ReleaseCapture();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    return;
+  }
   if (scrollCapturing_) {
     CancelScrollCapture();
     return;
@@ -2910,29 +2965,6 @@ void CaptureOverlay::HandleEscape() {
     }
     return;
   }
-  if (toolbarDragging_ || sizeSliderDragging_ || propertySliderDragging_) {
-    if (toolbarDragging_) toolbarPosition_ = toolbarPositionStart_;
-    toolbarDragging_ = false;
-    sizeSliderDragging_ = false;
-    propertySliderDragging_.reset();
-    EndSettingPreview();
-    if (GetCapture() == hwnd_) ReleaseCapture();
-    InvalidateRect(hwnd_, nullptr, FALSE);
-    return;
-  }
-  if (drawing_) {
-    if (commandAdjustment_ != SelectionAdjustment::None && selectedCommand_ &&
-        commandBeforeAdjust_) document_.Replace(*selectedCommand_, *commandBeforeAdjust_);
-    if (selectionAdjustment_ != SelectionAdjustment::None) selection_ = selectionBeforeAdjust_;
-    drawing_ = false;
-    previewCommand_.reset();
-    commandAdjustment_ = SelectionAdjustment::None;
-    commandBeforeAdjust_.reset();
-    selectionAdjustment_ = SelectionAdjustment::None;
-    if (GetCapture() == hwnd_) ReleaseCapture();
-    InvalidateRect(hwnd_, nullptr, FALSE);
-    return;
-  }
   if (selecting_) {
     selecting_ = false;
     selection_ = {};
@@ -2946,7 +2978,7 @@ void CaptureOverlay::HandleEscape() {
     return;
   }
   if (snapshotsExpanded_ || snapshotsAnimationProgress_ > 0.01f) {
-    RestoreHoverSnapshot(false);
+    RestoreHoverSnapshot(true);
     snapshotsAnimationFromProgress_ = std::clamp(snapshotsAnimationProgress_, 0.0f, 1.0f);
     snapshotsExpanded_ = false;
     snapshotsAnimating_ = true;
@@ -2975,7 +3007,6 @@ void CaptureOverlay::ReturnToSelection() {
   drawing_ = false;
   selecting_ = false;
   toolbarDragging_ = false;
-  sizeSliderDragging_ = false;
   propertySliderDragging_.reset();
   previewCommand_.reset();
   selectedCommand_.reset();
@@ -2987,6 +3018,7 @@ void CaptureOverlay::ReturnToSelection() {
   mosaicPreviewBitmap_.Reset();
   mosaicPreviewSignature_ = 0;
   editing_ = false;
+  toolbarPositionSet_ = false;
   windowSelection_ = false;
   selection_ = {};
 
@@ -3733,26 +3765,15 @@ CaptureOverlay::SelectionAdjustment CaptureOverlay::HitTestSelectionAdjustment(P
 }
 
 CaptureOverlay::SelectionAdjustment CaptureOverlay::HitTestSelectionHandle(POINT point) const {
-  // Tighter bands than HitTestSelectionAdjustment: with a drawing tool active
-  // only the border itself and the visible handle squares switch to region
-  // adjustment, so the interior keeps its drawing behaviour.
-  constexpr int cornerRadius = 8;
-  constexpr int edgeRadius = 5;
-  const auto isNear = [&](int x, int y, int radius) {
-    return std::abs(point.x - x) <= radius && std::abs(point.y - y) <= radius;
-  };
-  if (isNear(selection_.left, selection_.top, cornerRadius)) return SelectionAdjustment::TopLeft;
-  if (isNear(selection_.right, selection_.top, cornerRadius)) return SelectionAdjustment::TopRight;
-  if (isNear(selection_.left, selection_.bottom, cornerRadius)) return SelectionAdjustment::BottomLeft;
-  if (isNear(selection_.right, selection_.bottom, cornerRadius)) return SelectionAdjustment::BottomRight;
-  if (std::abs(point.x - selection_.left) <= edgeRadius && point.y >= selection_.top && point.y <= selection_.bottom)
-    return SelectionAdjustment::Left;
-  if (std::abs(point.x - selection_.right) <= edgeRadius && point.y >= selection_.top && point.y <= selection_.bottom)
-    return SelectionAdjustment::Right;
-  if (std::abs(point.y - selection_.top) <= edgeRadius && point.x >= selection_.left && point.x <= selection_.right)
-    return SelectionAdjustment::Top;
-  if (std::abs(point.y - selection_.bottom) <= edgeRadius && point.x >= selection_.left && point.x <= selection_.right)
-    return SelectionAdjustment::Bottom;
+  // Drawing owns the inside edge, except for the eight visible 8px handles.
+  // The outside of the frame is still draggable along its full length.
+  if (!Contains(selection_, point)) return HitTestSelectionAdjustment(point);
+  const LONG midX = (selection_.left + selection_.right) / 2;
+  const LONG midY = (selection_.top + selection_.bottom) / 2;
+  const bool xEdge = point.x - selection_.left <= 4 || selection_.right - point.x <= 4;
+  const bool yEdge = point.y - selection_.top <= 4 || selection_.bottom - point.y <= 4;
+  if ((xEdge && yEdge) || (xEdge && std::abs(point.y - midY) <= 4) ||
+      (yEdge && std::abs(point.x - midX) <= 4)) return HitTestSelectionAdjustment(point);
   return SelectionAdjustment::None;
 }
 
@@ -3844,12 +3865,21 @@ bool CaptureOverlay::ContinueLineAdjustment(PointF delta, const RectF& canvas) {
 
 void CaptureOverlay::ContinueCommandAdjustment(POINT point) {
   if (!selectedCommand_ || !commandBeforeAdjust_) return;
-  const int dx = point.x - dragStart_.x;
-  const int dy = point.y - dragStart_.y;
-  if (ContinueLineAdjustment({static_cast<float>(dx), static_cast<float>(dy)},
-        {0.0f, 0.0f, static_cast<float>(selection_.right - selection_.left),
-         static_cast<float>(selection_.bottom - selection_.top)})) return;
+  const PointF local = longPreview_ ? LongPreviewToImage(point) : ToSelectionPoint(point);
+  const PointF start = longPreview_ ? longPreviewDragStart_ : ToSelectionPoint(dragStart_);
+  const PointF delta{local.x - start.x, local.y - start.y};
   RectF next = selectedCommandBeforeBounds_;
+  // After a crop an object may straddle the canvas. Allow its existing
+  // overhang, so grabbing it cannot snap it inward or invert clamp limits.
+  const auto* line = EndpointShape(&*commandBeforeAdjust_);
+  const RectF extent = line ? NormalizeRect(line->start, line->end) : next;
+  const RectF canvas{
+      std::min(0.0f, extent.left), std::min(0.0f, extent.top),
+      std::max(extent.right, static_cast<float>(longPreview_ ? longCaptureResult_->width
+                                                            : selection_.right - selection_.left)),
+      std::max(extent.bottom, static_cast<float>(longPreview_ ? longCaptureResult_->height
+                                                             : selection_.bottom - selection_.top))};
+  if (ContinueLineAdjustment(delta, canvas)) return;
   const bool left = commandAdjustment_ == SelectionAdjustment::Left ||
                     commandAdjustment_ == SelectionAdjustment::TopLeft ||
                     commandAdjustment_ == SelectionAdjustment::BottomLeft;
@@ -3863,25 +3893,15 @@ void CaptureOverlay::ContinueCommandAdjustment(POINT point) {
                       commandAdjustment_ == SelectionAdjustment::BottomLeft ||
                       commandAdjustment_ == SelectionAdjustment::BottomRight;
   if (commandAdjustment_ == SelectionAdjustment::Move) {
-    const float width = next.right - next.left;
-    const float height = next.bottom - next.top;
-    next.left = std::clamp(selectedCommandBeforeBounds_.left + static_cast<float>(dx), 0.0f,
-                           static_cast<float>(selection_.right - selection_.left) - width);
-    next.top = std::clamp(selectedCommandBeforeBounds_.top + static_cast<float>(dy), 0.0f,
-                          static_cast<float>(selection_.bottom - selection_.top) - height);
-    next.right = next.left + width;
-    next.bottom = next.top + height;
+    const float dx = std::clamp(delta.x, canvas.left - next.left, canvas.right - next.right);
+    const float dy = std::clamp(delta.y, canvas.top - next.top, canvas.bottom - next.bottom);
+    next.left += dx; next.right += dx;
+    next.top += dy; next.bottom += dy;
   } else {
-    const float width = static_cast<float>(selection_.right - selection_.left);
-    const float height = static_cast<float>(selection_.bottom - selection_.top);
-    if (left) next.left = std::clamp(selectedCommandBeforeBounds_.left + static_cast<float>(dx), 0.0f,
-                                     next.right - 4.0f);
-    if (right) next.right = std::clamp(selectedCommandBeforeBounds_.right + static_cast<float>(dx),
-                                       next.left + 4.0f, width);
-    if (top) next.top = std::clamp(selectedCommandBeforeBounds_.top + static_cast<float>(dy), 0.0f,
-                                   next.bottom - 4.0f);
-    if (bottom) next.bottom = std::clamp(selectedCommandBeforeBounds_.bottom + static_cast<float>(dy),
-                                         next.top + 4.0f, height);
+    if (left) next.left = std::clamp(next.left + delta.x, canvas.left, next.right - 4.0f);
+    if (right) next.right = std::clamp(next.right + delta.x, next.left + 4.0f, canvas.right);
+    if (top) next.top = std::clamp(next.top + delta.y, canvas.top, next.bottom - 4.0f);
+    if (bottom) next.bottom = std::clamp(next.bottom + delta.y, next.top + 4.0f, canvas.bottom);
   }
   EditCommand updated = *commandBeforeAdjust_;
   TransformCommand(updated, selectedCommandBeforeBounds_, next);
@@ -3918,6 +3938,14 @@ void CaptureOverlay::ContinueSelectionAdjustment(POINT point) {
     if (bottom) next.bottom = std::clamp(selectionBeforeAdjust_.bottom + dy, next.top + 4,
                                          static_cast<LONG>(snapshot_.height));
   }
+  SetAdjustedSelection(next);
+}
+
+void CaptureOverlay::SetAdjustedSelection(const RECT& next) {
+  // Commands are exported relative to the crop. Rebase by the actual clamped
+  // origin delta, including on Escape, keeping the same desktop pixels marked.
+  document_.Translate(static_cast<float>(selection_.left - next.left),
+                      static_cast<float>(selection_.top - next.top));
   selection_ = next;
 }
 
@@ -3985,71 +4013,77 @@ void CaptureOverlay::DrawCommandHandlesTransformed(D2D1_POINT_2F origin, float s
 }
 
 void CaptureOverlay::DrawToolIcon(Tool tool, const RECT& rect, bool active) {
-  // A cooler pearl-white inactive ink and a blue selected ink stay crisp against
-  // the flat graphite tiles used by the original floating toolbar.
-  const D2D1_COLOR_F color = active ? D2D1::ColorF(.96f, .99f, 1.0f, 1.0f)
-                                    : D2D1::ColorF(.75f, .83f, .96f, .98f);
+  const auto ink = active ? D2D1::ColorF(1, 1, 1, 1) : D2D1::ColorF(.92f, .95f, 1, 1);
+  const auto accent = active ? D2D1::ColorF(.65f, .93f, 1, 1) : D2D1::ColorF(.47f, .83f, 1, 1);
   ComPtr<ID2D1SolidColorBrush> brush;
-  renderTarget_->CreateSolidColorBrush(color, &brush);
-  const ComPtr<ID2D1StrokeStyle> rounded = RoundCapStyle(d2dFactory_.Get());
-  // Every tool glyph lives on the shared 24x24 grid so the whole toolbar
-  // reads as one family: identical optical margins, stroke weights and caps.
+  renderTarget_->CreateSolidColorBrush(ink, &brush);
+  const auto rounded = RoundCapStyle(d2dFactory_.Get());
   const GlyphPen pen{renderTarget_.Get(), brush.Get(), rounded.Get(), d2dFactory_.Get(),
-                     IconGrid::For(ToD2D(rect))};
+                     IconGrid::Toolbar(ToD2D(rect))};
+  // Optical 24-unit redraw of assets/toolbar-icons-source.png.
   switch (tool) {
     case Tool::Pen:
-      // Lucide pencil: one closed body polygon plus the barrel seam.
-      pen.Poly({{4, 16}, {17, 3}, {21, 7}, {8, 20}, {4, 20}}, 1.7f, true);
-      pen.Line(15, 5, 19, 9, 1.5f);
+      pen.Poly({{6,17}, {7,12.5f}, {16,3.5f}, {18,3.5f}, {20.5f,6}, {20.5f,8},
+                {11.5f,17}, {6,18}}, 1.7f, true);
+      pen.Line(7.5f,12.5f,11.5f,16.5f,1.4f);
+      brush->SetColor(accent);
+      pen.Line(14.5f,6,18,9.5f);
+      pen.Poly({{3,21}, {5,20.3f}, {7,20.4f}, {11,21.2f}, {13,21}, {15,20}}, 1.5f);
       break;
     case Tool::Rectangle:
-      pen.RoundedRect(5, 5, 19, 19, 2.2f, 1.8f);
+      pen.RoundedRect(3, 5.5f, 21, 18.5f, 2.5f);
       break;
     case Tool::Ellipse:
-      pen.Circle(12, 12, 7.4f, 1.8f);
+      renderTarget_->DrawEllipse({pen.grid.P(12, 12), pen.Weight(9), pen.Weight(6.75f)},
+                                  brush.Get(), pen.Weight(1.7f));
       break;
     case Tool::Line:
-      // Round caps terminate the single diagonal, so no end rings are needed.
-      pen.Line(6.5f, 17.5f, 17.5f, 6.5f, 2.2f);
+      pen.Line(6, 18, 18, 6);
+      for (const auto p : {PointF{5,19}, PointF{19,5}}) {
+        pen.Dot(p.x, p.y, 2.75f);
+        brush->SetColor(accent);
+        pen.Dot(p.x, p.y, 1.55f);
+        brush->SetColor(ink);
+      }
       break;
     case Tool::Arrow:
-      pen.Line(5, 19, 18.5f, 5.5f, 1.9f);
-      pen.Line(11, 5.5f, 18.5f, 5.5f, 1.9f);
-      pen.Line(18.5f, 5.5f, 18.5f, 13, 1.9f);
+      pen.Line(5, 19, 19, 5, 2);
+      pen.Poly({{10,5}, {19,5}, {19,14}}, 2);
       break;
     case Tool::Text:
-      // T with an insertion caret; see assets/text-tool-icon.svg.
-      pen.Poly({{4.5f, 8}, {4.5f, 5.5f}, {15.5f, 5.5f}, {15.5f, 8}}, 1.8f);
-      pen.Line(10, 5.5f, 10, 18.5f, 1.8f);
-      pen.Line(7, 18.5f, 13, 18.5f, 1.8f);
-      pen.Line(19.5f, 9, 19.5f, 18.5f, 1.55f);
-      pen.Line(18, 9, 21, 9, 1.55f);
-      pen.Line(18, 18.5f, 21, 18.5f, 1.55f);
+      pen.Poly({{3.5f,8}, {3.5f,5}, {15.5f,5}, {15.5f,8}}, 1.8f);
+      pen.Line(9.5f, 5, 9.5f, 19, 2.5f);
+      pen.Line(6.5f, 19, 12.5f, 19, 1.8f);
+      brush->SetColor(accent);
+      pen.Line(19.5f, 4, 19.5f, 20, 1.5f);
+      pen.Line(18, 4, 21, 4, 1.5f);
+      pen.Line(18, 20, 21, 20, 1.5f);
       break;
     case Tool::MosaicBrush:
-      // A brush silhouette beside pixels; see assets/mosaic-brush-icon.svg.
-      pen.FillRoundedRect(3.5f, 5.5f, 7, 9, .6f);
-      pen.FillRoundedRect(8.75f, 5.5f, 11.5f, 8.25f, .5f);
-      pen.FillRoundedRect(3.5f, 10.5f, 6.25f, 13.25f, .5f);
-      pen.Poly({{8, 13.25f}, {10.75f, 12.5f}, {18, 5.25f}, {20.5f, 7.75f},
-                {13.25f, 15}, {11.5f, 17.75f}, {8.5f, 19}, {5, 19}, {6.75f, 16.5f}},
-               1.7f, true);
-      pen.Line(10.75f, 12.5f, 13.25f, 15, 1.7f);
+      pen.Poly({{8,13}, {9,10.5f}, {17,3}, {19,3}, {20.5f,4.5f}, {20.5f,6},
+                {13,14}, {10.5f,15}}, 1.6f, true);
+      pen.Line(9, 10.5f, 13, 14, 1.4f);
+      pen.Poly({{8,13}, {6,13.5f}, {4.5f,15.5f}, {4,18}, {2.5f,20}, {6,20.5f},
+                {9,19.5f}, {10.5f,17.5f}, {10.5f,15}}, 1.5f);
+      brush->SetColor(accent);
+      pen.Line(6,18.5f,8.5f,16,2.4f);
+      for (int i = 0; i < 3; ++i) {
+        const float x = 12.5f + i * 3.5f, y = 18.5f - i * 3;
+        pen.FillRoundedRect(x, y, x + 2.6f, y + 2.6f, .4f);
+      }
       break;
     case Tool::MosaicRectangle:
-      // Open selection corners around pixels; see assets/mosaic-rectangle-icon.svg.
-      pen.Poly({{4, 8}, {4, 4}, {8, 4}}, 1.7f);
-      pen.Poly({{16, 4}, {20, 4}, {20, 8}}, 1.7f);
-      pen.Poly({{20, 16}, {20, 20}, {16, 20}}, 1.7f);
-      pen.Poly({{8, 20}, {4, 20}, {4, 16}}, 1.7f);
-      pen.FillRoundedRect(7.5f, 7.5f, 11, 11, .6f);
-      pen.FillRoundedRect(13, 7.5f, 16.5f, 11, .6f);
-      pen.FillRoundedRect(7.5f, 13, 11, 16.5f, .6f);
-      pen.FillRoundedRect(13, 13, 16.5f, 16.5f, .6f);
+      pen.Poly({{3.5f,8}, {3.5f,4}, {7.5f,4}});
+      pen.Poly({{16.5f,4}, {20.5f,4}, {20.5f,8}});
+      pen.Poly({{20.5f,16}, {20.5f,20}, {16.5f,20}});
+      pen.Poly({{7.5f,20}, {3.5f,20}, {3.5f,16}});
+      brush->SetColor(accent);
+      for (float x : {7.0f,13.0f})
+        for (float y : {7.0f,13.0f}) pen.FillRoundedRect(x,y,x+4,y+4,.5f);
       break;
     case Tool::Select:
-      // A single clean pointer polygon (the marching dots vanished at 16px).
-      pen.Poly({{5, 5}, {9.3f, 19}, {11.6f, 13.7f}, {17.5f, 11.5f}}, 1.6f, true);
+      pen.Poly({{6,3}, {18.5f,13}, {13.5f,13.5f}, {16,19.5f}, {12.5f,21},
+                {10,15.5f}, {6,19}}, 1.7f, true);
       break;
     case Tool::Frame:
       // Open corner brackets read as a framing tool instead of another box.
@@ -4067,20 +4101,17 @@ void CaptureOverlay::DrawActionIcon(bool save, const RECT& rect) {
   renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.94f, .98f, 1.0f, 1.0f), &brush);
   const ComPtr<ID2D1StrokeStyle> rounded = RoundCapStyle(d2dFactory_.Get());
   const GlyphPen pen{renderTarget_.Get(), brush.Get(), rounded.Get(), d2dFactory_.Get(),
-                     IconGrid::For(ToD2D(rect))};
+                     IconGrid::Toolbar(ToD2D(rect))};
   if (!save) {
-    // Copy: two overlapping sheets, offset like the Lucide copy mark.
-    pen.RoundedRect(8.5f, 8.5f, 20, 20, 2.2f, 1.7f);
-    pen.RoundedRect(4, 4, 15.5f, 15.5f, 2.2f, 1.7f);
+    pen.RoundedRect(3.5f, 7, 15.5f, 21, 2);
+    brush->SetColor(D2D1::ColorF(.54f, .92f, 1, 1));
+    pen.Poly({{8,5}, {8,4}, {9,3}, {19,3}, {20.5f,4.5f}, {20.5f,15},
+              {19,16.5f}, {18,16.5f}});
     return;
   }
-  // Save: an arrow settling into a tray (download-to-disk convention).
-  pen.Line(12, 4.5f, 12, 15, 1.9f);
-  pen.Line(8.3f, 11.3f, 12, 15, 1.9f);
-  pen.Line(12, 15, 15.7f, 11.3f, 1.9f);
-  pen.Line(4.5f, 17.2f, 4.5f, 19.5f, 1.9f);
-  pen.Line(4.5f, 19.5f, 19.5f, 19.5f, 1.9f);
-  pen.Line(19.5f, 19.5f, 19.5f, 17.2f, 1.9f);
+  pen.Line(12, 3.5f, 12, 14, 1.9f);
+  pen.Poly({{8,10}, {12,14}, {16,10}}, 1.9f);
+  pen.Poly({{4,14}, {4,19}, {5,20}, {19,20}, {20,19}, {20,14}}, 1.9f);
 }
 
 void CaptureOverlay::DrawPropertyIcon(PropertyAction action, const RECT& rect) {
@@ -4099,19 +4130,7 @@ void CaptureOverlay::DrawPropertyIcon(PropertyAction action, const RECT& rect) {
   const GlyphPen pen{renderTarget_.Get(), brush.Get(), rounded.Get(), d2dFactory_.Get(),
                      IconGrid::For(ToD2D(rect))};
   switch (action) {
-    case PropertyAction::SizeDown:
-      // Magnifier with a minus.
-      pen.Circle(10.7f, 10.7f, 6.2f, 1.6f);
-      pen.Line(7.5f, 10.7f, 13.9f, 10.7f, 1.6f);
-      pen.Line(15.3f, 15.3f, 19.3f, 19.3f, 1.7f);
-      break;
-    case PropertyAction::SizeUp:
-      // Magnifier with a plus.
-      pen.Circle(10.7f, 10.7f, 6.2f, 1.6f);
-      pen.Line(7.5f, 10.7f, 13.9f, 10.7f, 1.55f);
-      pen.Line(10.7f, 7.5f, 10.7f, 13.9f, 1.55f);
-      pen.Line(15.3f, 15.3f, 19.3f, 19.3f, 1.7f);
-      break;
+    case PropertyAction::Size: break;  // DrawSlider owns the two size glyphs.
     case PropertyAction::Color:
       // Palette disc with three wells and a thumb notch.
       pen.Circle(12, 12, 7.4f, 1.6f);
@@ -4200,53 +4219,51 @@ int CaptureOverlay::ToolbarNormalWidth() const {
   return kToolbarWidth - (IsBurstSession() ? kToolbarToolGap + kToolbarToolSize : 0);
 }
 
-// The bar's width in the current mode: the normal editing bar, the compact
-// long-capture bar, or the two-column long-review palette.
+// The editor and stitched-image review share the same tool row.
 int CaptureOverlay::ToolbarCurrentWidth() const {
   return longCaptureMode_ ? kToolbarLongWidth : ToolbarNormalWidth();
 }
 
 RECT CaptureOverlay::ToolbarRect() const {
-  const int requestedWidth = ToolbarCurrentWidth();
-  const int requestedHeight = longCaptureMode_ ? kToolbarSelectHeight
-                              : tool_ == Tool::Select ? kToolbarSelectHeight : kToolbarEditHeight;
-  RECT work = ToolbarWorkArea();
-  const int workWidth = std::max(1, static_cast<int>(work.right - work.left));
-  const int workHeight = std::max(1, static_cast<int>(work.bottom - work.top));
-  const int width = std::min(requestedWidth, workWidth);
-  const int height = std::min(requestedHeight, workHeight);
-  const RECT anchor = HasArea(selection_) ? selection_
-                                          : RECT{snapshot_.width / 2, snapshot_.height / 2,
-                                                 snapshot_.width / 2, snapshot_.height / 2};
-  const int gap = 12;
-  const std::array<RECT, 4> candidates{{
-      {anchor.left, anchor.bottom + gap, anchor.left + width, anchor.bottom + gap + height},
-      {anchor.left, anchor.top - gap - height, anchor.left + width, anchor.top - gap},
-      {anchor.right + gap, anchor.top, anchor.right + gap + width, anchor.top + height},
-      {anchor.left - gap - width, anchor.top, anchor.left - gap, anchor.top + height},
-  }};
-  auto fits = [&](const RECT& rect) {
-    return rect.left >= work.left && rect.top >= work.top &&
-           rect.right <= work.right && rect.bottom <= work.bottom;
+  // Compute the anchor with the expanded footprint. Switching tools changes
+  // only the bottom edge, even above the selection or next to the taskbar.
+  const RECT work = ToolbarWorkArea();
+  const LONG width = std::min<LONG>(ToolbarCurrentWidth(), work.right - work.left);
+  const LONG reserved = std::min<LONG>(longCaptureMode_ ? kToolbarSelectHeight : kToolbarEditHeight,
+                                       work.bottom - work.top);
+  const bool extraRow = tool_ == Tool::Text || tool_ == Tool::Rectangle || tool_ == Tool::Ellipse;
+  const bool compact = tool_ == Tool::Select || (longPreview_ && longPreviewStage_ == LongPreviewStage::Crop);
+  const LONG height = std::min<LONG>(reserved, compact ? kToolbarSelectHeight :
+                                     extraRow ? kToolbarEditHeight : kToolbarPropertyTop);
+  const auto place = [&](LONG x, LONG y) {
+    x = std::clamp(x, work.left, work.right - width);
+    y = std::clamp(y, work.top, work.bottom - reserved);
+    return RECT{x, y, x + width, y + height};
   };
-  if (!toolbarPositionSet_) {
-    for (const RECT& candidate : candidates) {
-      if (fits(candidate)) return candidate;
-    }
-    RECT clamped = candidates.front();
-    clamped.left = std::clamp(clamped.left, work.left, work.right - width);
-    clamped.top = std::clamp(clamped.top, work.top, work.bottom - height);
-    clamped.right = clamped.left + width;
-    clamped.bottom = clamped.top + height;
-    return clamped;
-  }
-  RECT positioned{toolbarPosition_.x, toolbarPosition_.y,
-                  toolbarPosition_.x + width, toolbarPosition_.y + height};
-  positioned.left = std::clamp(positioned.left, work.left, work.right - width);
-  positioned.top = std::clamp(positioned.top, work.top, work.bottom - height);
-  positioned.right = positioned.left + width;
-  positioned.bottom = positioned.top + height;
-  return positioned;
+  if (toolbarPositionSet_) return place(toolbarPosition_.x, toolbarPosition_.y);
+  const RECT anchor = selectionAdjustment_ != SelectionAdjustment::None ? selectionBeforeAdjust_ : selection_;
+  constexpr int gap = 8;
+  // Clamp along the free axis before changing sides near a monitor edge.
+  if (anchor.bottom + gap + reserved <= work.bottom) return place(anchor.left, anchor.bottom + gap);
+  if (anchor.top - gap - reserved >= work.top) return place(anchor.left, anchor.top - gap - reserved);
+  if (anchor.right + gap + width <= work.right) return place(anchor.right + gap, anchor.top);
+  if (anchor.left - gap - width >= work.left) return place(anchor.left - gap - width, anchor.top);
+  return place(anchor.left, anchor.bottom + gap);
+}
+
+void CaptureOverlay::SaveToolbar(ToolbarState& state) {
+  state = {toolbarPositionSet_, toolbarPosition_, tool_};
+  tooltipVisible_ = false;
+  EndSettingPreview();
+}
+
+void CaptureOverlay::RestoreToolbar(const ToolbarState& state) {
+  toolbarPositionSet_ = state.positioned;
+  toolbarPosition_ = state.position;
+  tool_ = state.tool;
+  tooltipVisible_ = false;
+  selectedCommand_.reset();
+  textPlacementReleasePending_ = false;
 }
 
 RECT CaptureOverlay::ToolbarWorkArea() const {
@@ -4276,17 +4293,22 @@ RECT CaptureOverlay::ToolbarWorkArea() const {
 
 RECT CaptureOverlay::ToolbarToolRect(size_t index) const {
   const RECT toolbar = ToolbarRect();
-  const int x = toolbar.left + kToolbarMargin +
-                static_cast<int>(index) * (kToolbarToolSize + kToolbarToolGap);
-  return {x, toolbar.top + kBarUtilityStrip + kToolbarMargin, x + kToolbarToolSize,
-          toolbar.top + kBarUtilityStrip + kToolbarMargin + kToolbarToolSize};
+  // Space tool targets evenly, leaving the same group gap before the
+  // long-capture/copy group in single and burst sessions.
+  const LONG first = toolbar.left + 20;
+  const LONG end = (IsBurstSession() ? ToolbarCopyRect() : ToolbarLongEntryRect()).left - 14;
+  const LONG width = std::min<LONG>(32, (end - first) / static_cast<LONG>(toolButtons_.size()));
+  const LONG x = first + static_cast<LONG>(index) * (end - first - width) /
+                         static_cast<LONG>(toolButtons_.size() - 1);
+  const LONG y = toolbar.top + kToolbarMargin;
+  return {x, y, x + width, y + kToolbarToolSize};
 }
 
 RECT CaptureOverlay::ToolbarCopyRect() const {
   const RECT toolbar = ToolbarRect();
-  const int x = toolbar.right - kToolbarMargin - kToolbarActionSize * 2 - kToolbarToolGap;
-  return {x, toolbar.top + kBarUtilityStrip + kToolbarMargin, x + kToolbarActionSize,
-          toolbar.top + kBarUtilityStrip + kToolbarMargin + kToolbarToolSize};
+  const int x = toolbar.right - kUtilityWidth - kToolbarActionSize * 2 - kToolbarToolGap;
+  return {x, toolbar.top + kToolbarMargin, x + kToolbarActionSize,
+          toolbar.top + kToolbarMargin + kToolbarToolSize};
 }
 
 RECT CaptureOverlay::ToolbarSaveRect() const {
@@ -4296,14 +4318,11 @@ RECT CaptureOverlay::ToolbarSaveRect() const {
 }
 
 // --- Utility buttons (gray back / red close) --------------------------------
-// Every bar except the capturing bar carries the same half-cell pair in a
-// dedicated strip along its top edge.  They are drawn last and hit-tested
-// first, so they always sit on their own topmost layer of the bar.
-
 RECT CaptureOverlay::UtilityCloseRect() const {
   const RECT toolbar = ToolbarRect();
-  return {toolbar.right - kUtilityEdge - kUtilityButtonSize, toolbar.top + 4,
-          toolbar.right - kUtilityEdge, toolbar.top + 4 + kUtilityButtonSize};
+  const LONG top = toolbar.top + (kToolbarSelectHeight - kUtilityButtonSize) / 2;
+  return {toolbar.right - kUtilityEdge - kUtilityButtonSize, top,
+          toolbar.right - kUtilityEdge, top + kUtilityButtonSize};
 }
 
 RECT CaptureOverlay::UtilityBackRect() const {
@@ -4363,7 +4382,7 @@ void CaptureOverlay::DrawBarUtilityButtons(float alpha) {
                    backHover ? .72f : .58f, .96f * alpha),
       &grayDisc);
   renderTarget_->CreateSolidColorBrush(
-      D2D1::ColorF(backHover ? .95f : .87f, closeHover ? .38f : .30f,
+      D2D1::ColorF(closeHover ? .95f : .87f, closeHover ? .38f : .30f,
                    closeHover ? .40f : .32f, .96f * alpha),
       &redDisc);
   renderTarget_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, .96f * alpha), &glyph);
@@ -4394,55 +4413,30 @@ void CaptureOverlay::DrawBarUtilityButtons(float alpha) {
   drawGlyph(close, true);
 }
 
-// Bottom-right cells of the two-row long-review palette: copy (cancel while a
-// crop is pending) then save (apply crop) follow the last tool button on the
-// final row.
-RECT CaptureOverlay::LongBarActionRect(int column) const {
-  const RECT toolbar = ToolbarRect();
-  const int toolCount = static_cast<int>(kLongPreviewTools.size()) + 1;  // crop + tools
-  const int lastRow = (toolCount - 1) / kLongBarButtonsPerRow;
-  const int filledOnLastRow = toolCount - lastRow * kLongBarButtonsPerRow;
-  const int left =
-      toolbar.left + 12 + (filledOnLastRow + column) * (kLongPreviewToolSize + kLongPreviewToolGap);
-  const int top = toolbar.top + kBarUtilityStrip + 12 + lastRow * (kLongPreviewToolSize + kLongPreviewToolGap);
-  return {left, top, left + kLongPreviewToolSize, top + kLongPreviewToolSize};
-}
-
 RECT CaptureOverlay::ToolbarMoreColorRect() const {
   const RECT toolbar = ToolbarRect();
-  return {toolbar.left + 184, toolbar.top + kToolbarSecondaryTop + 5,
-          toolbar.left + 204, toolbar.top + kToolbarSecondaryTop + 5 + kToolbarPresetSize};
+  const LONG x = SizeSliderRect().right + kToolbarToolGap;
+  const LONG y = toolbar.top + kToolbarSecondaryTop + (kToolbarSecondaryHeight - kToolbarPresetSize) / 2;
+  return {x, y, x + kToolbarPresetSize, y + kToolbarPresetSize};
 }
 
 RECT CaptureOverlay::ToolbarPresetRect(size_t index) const {
-  const RECT toolbar = ToolbarRect();
-  const int x = toolbar.left + kToolbarPresetStart +
-                static_cast<int>(index) * kToolbarPresetStep;
-  return {x, toolbar.top + kToolbarSecondaryTop + 5, x + kToolbarPresetSize,
-          toolbar.top + kToolbarSecondaryTop + 5 + kToolbarPresetSize};
+  RECT rect = ToolbarMoreColorRect();
+  OffsetRect(&rect, kSwatchGap + static_cast<int>(index + 1) * kToolbarPresetStep, 0);
+  return rect;
 }
 
 RECT CaptureOverlay::ToolbarFillPresetRect(size_t index) const {
-  const RECT toolbar = ToolbarRect();
-  int start = toolbar.left + 12;
-  for (const PropertyButton& button : PropertyButtons()) {
-    if (button.action != PropertyAction::FillColor) continue;
-    start = button.rect.left + 42;
-    break;
-  }
-  const int x = start + static_cast<int>(index) * 18;
-  const int y = toolbar.top + kToolbarPropertyTop + 10;
-  return {x, y, x + 14, y + 14};
+  RECT rect = ToolbarPresetRect(index);
+  OffsetRect(&rect, 0, kToolbarPropertyTop - kToolbarSecondaryTop);
+  return rect;
 }
 
 RECT CaptureOverlay::ToolbarFillMoreColorRect() const {
-  for (const PropertyButton& button : PropertyButtons()) {
-    if (button.action == PropertyAction::FillColor) {
-      const int y = ToolbarRect().top + kToolbarPropertyTop + 10;
-      return {button.rect.left + 24, y, button.rect.left + 38, y + 14};
-    }
-  }
-  return {};
+  if (!HasSizeControl() || (ActiveFillOpacity() <= 0.0f && propertySliderDragging_ != PropertyAction::FillOpacity)) return {};
+  RECT rect = ToolbarMoreColorRect();
+  OffsetRect(&rect, 0, kToolbarPropertyTop - kToolbarSecondaryTop);
+  return rect;
 }
 
 bool CaptureOverlay::HitTestToolbarMoreColor(POINT point) const {
@@ -4455,12 +4449,155 @@ bool CaptureOverlay::HitTestToolbarFillMoreColor(POINT point) const {
   return HasArea(rect, 1) && Contains(rect, point);
 }
 
+// The same endpoints drive painting and input. Logarithmic size controls
+// spend most of their travel on common values without losing the old maxima.
+float CaptureOverlay::SliderRange::ToRatio(float value) const {
+  value = std::clamp(value, min, max);
+  return logarithmic ? std::log(value / min) / std::log(max / min) : (value - min) / (max - min);
+}
+
+float CaptureOverlay::SliderRange::FromRatio(float ratio) const {
+  ratio = std::clamp(ratio, 0.0f, 1.0f);
+  const float value = logarithmic ? min * std::pow(max / min, ratio) : std::lerp(min, max, ratio);
+  return max == 1 ? std::round(value * 100) / 100 : std::round(value);
+}
+
+CaptureOverlay::SliderRange CaptureOverlay::RangeFor(PropertyAction action) const {
+  if (action == PropertyAction::Size) {
+    if (tool_ == Tool::Text) return {8, 256, true};
+    if (tool_ == Tool::MosaicBrush) return {4, 256, true};
+    return {1, 128, true};
+  }
+  if (action == PropertyAction::MosaicStrength) {
+    const auto* mosaic = ActiveMosaic();
+    return (mosaic ? mosaic->style : config_.mosaicStyle) == MosaicStyle::Blur
+               ? SliderRange{1, 64, true} : SliderRange{2, 128, true};
+  }
+  if (action == PropertyAction::MosaicFeather) return {0, 32, false};
+  return {0, 1, false};
+}
+
+static RECT SliderTrack(RECT rect) {
+  // Reserve both semantic icons and a fixed-width trailing readout.
+  rect.left += 23;
+  rect.right -= 60;
+  return rect;
+}
+
+bool CaptureOverlay::BeginSlider(POINT point) {
+  const auto begin = [&](PropertyAction action, const RECT& bounds) {
+    RECT hit = SliderTrack(bounds);
+    InflateRect(&hit, 7, -3);
+    if (!Contains(bounds, point)) return false;
+    if (!Contains(hit, point)) return true;
+    propertySliderDragging_ = action;
+    sliderBounds_ = bounds;
+    if (!longPreview_) BeginSettingPreview(point);
+    SetCapture(hwnd_);
+    UpdateSlider(point);
+    return true;
+  };
+  if (HasSizeControl() && begin(PropertyAction::Size, SizeSliderRect())) return true;
+  for (const auto& button : PropertyButtons()) {
+    if (button.slider && begin(button.action, button.rect)) return true;
+  }
+  return false;
+}
+
+void CaptureOverlay::UpdateSlider(POINT point) {
+  const RECT track = SliderTrack(sliderBounds_);
+  const float ratio = static_cast<float>(point.x - track.left) / std::max(1L, track.right - track.left);
+  const auto action = *propertySliderDragging_;
+  const float value = RangeFor(action).FromRatio(ratio);
+  switch (action) {
+    case PropertyAction::Size: SetActiveSize(value); break;
+    case PropertyAction::Opacity: SetActiveOpacity(value); break;
+    case PropertyAction::FillOpacity: SetActiveFillOpacity(value); break;
+    case PropertyAction::MosaicStrength: SetActiveMosaicStrength(value); break;
+    case PropertyAction::MosaicFeather: SetActiveMosaicFeather(value); break;
+    default: break;
+  }
+}
+
+void CaptureOverlay::DrawSlider(PropertyAction action, const RECT& rect) {
+  const RECT track = SliderTrack(rect);
+  const float y = (rect.top + rect.bottom) * .5f;
+  const float left = static_cast<float>(track.left);
+  const float right = static_cast<float>(track.right);
+  const bool percent = action == PropertyAction::Opacity || action == PropertyAction::FillOpacity;
+  const float value = action == PropertyAction::Size ? ActiveSize()
+                    : action == PropertyAction::Opacity ? ActiveOpacity()
+                    : action == PropertyAction::FillOpacity ? ActiveFillOpacity()
+                    : action == PropertyAction::MosaicStrength ? ActiveMosaicStrength()
+                    : ActiveMosaicFeather();
+  const float x = std::lerp(left, right, RangeFor(action).ToRatio(value));
+  const bool dragging = propertySliderDragging_ == action;
+  const auto ink = D2D1::ColorF(.85f, .91f, .99f, 1);
+  const auto accent = D2D1::ColorF(.43f, .80f, 1.0f, 1);
+  ComPtr<ID2D1SolidColorBrush> brush;
+  if (FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.07f, .10f, .15f, .65f), &brush))) return;
+  const auto row = D2D1::RoundedRect({static_cast<float>(rect.left), y - 14,
+                                      static_cast<float>(rect.right), y + 14}, 7, 7);
+  renderTarget_->FillRoundedRectangle(row, brush.Get());
+  brush->SetColor(D2D1::ColorF(.29f, .35f, .43f, 1));
+  renderTarget_->FillRoundedRectangle(D2D1::RoundedRect({left, y - 2, right, y + 2}, 2, 2), brush.Get());
+  brush->SetColor(accent);
+  if (x > left) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect({left, y - 2, x, y + 2}, 2, 2), brush.Get());
+  if (dragging) renderTarget_->DrawRoundedRectangle(row, brush.Get(), 1);
+  brush->SetColor(ink);
+  renderTarget_->FillEllipse({{x, y}, 5.5f, 5.5f}, brush.Get());
+  for (bool high : {false, true}) {
+    const float cx = high ? right + 13 : left - 13;
+    brush->SetColor(high ? accent : ink);
+    if (percent) {
+      const bool fill = action == PropertyAction::FillOpacity;
+      const auto box = D2D1::RoundedRect({cx - 5, y - 5, cx + 5, y + 5}, 1.5f, 1.5f);
+      const D2D1_ELLIPSE disc{{cx, y}, 5, 5};
+      if (!high) {
+        if (fill) renderTarget_->DrawRoundedRectangle(box, brush.Get(), 1.2f);
+        else renderTarget_->DrawEllipse(disc, brush.Get(), 1.2f);
+        renderTarget_->PushAxisAlignedClip({cx, y - 6, cx + 6, y + 6}, D2D1_ANTIALIAS_MODE_ALIASED);
+        brush->SetOpacity(.55f);
+      }
+      if (fill) renderTarget_->FillRoundedRectangle(box, brush.Get());
+      else renderTarget_->FillEllipse(disc, brush.Get());
+      if (!high) {
+        renderTarget_->PopAxisAlignedClip();
+        brush->SetOpacity(1);
+      }
+    } else if (action == PropertyAction::Size && tool_ == Tool::Text) {
+      DrawText(L"A", {cx - 9, y - 12, cx + 9, y + 12}, high ? 17.0f : 11.0f,
+               high ? accent : ink, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    } else if (action == PropertyAction::MosaicStrength || action == PropertyAction::MosaicFeather) {
+      const int n = action == PropertyAction::MosaicStrength && high ? 2 : 3;
+      const float cell = 12.0f / n;
+      for (int col = 0; col < n; ++col) {
+        if (action == PropertyAction::MosaicFeather && high) brush->SetOpacity(1 - col * .4f);
+        for (int rowIndex = 0; rowIndex < n; ++rowIndex) {
+          const float x0 = cx - 6 + col * cell, y0 = y - 6 + rowIndex * cell;
+          renderTarget_->FillRectangle({x0, y0, x0 + cell - 1, y0 + cell - 1}, brush.Get());
+        }
+      }
+      brush->SetOpacity(1);
+    } else if (tool_ == Tool::MosaicBrush) {
+      const float r = high ? 6.0f : 2.5f;
+      renderTarget_->FillEllipse({{cx, y}, r, r}, brush.Get());
+    } else {
+      const float r = high ? 2.8f : .8f;
+      renderTarget_->FillRoundedRectangle(D2D1::RoundedRect({cx - 6, y - r, cx + 6, y + r}, r, r), brush.Get());
+    }
+  }
+  const auto label = std::to_wstring(std::lround(value * (percent ? 100 : 1))) + (percent ? L"%" : L"");
+  DrawText(label, {right + 23, y - 12, static_cast<float>(rect.right - 6), y + 12},
+           12, ink, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_FONT_WEIGHT_MEDIUM);
+}
+
 void CaptureOverlay::DrawToolbar() {
   const RECT toolbar = ToolbarRect();
   EnsureToolbarBackdrop();
   ComPtr<ID2D1SolidColorBrush> shadow, background;
   renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, .30f), &shadow);
-  renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.055f, .07f, .10f, .60f), &background);
+  renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.055f, .075f, .11f, toolbarBackdropBitmap_ ? .82f : .97f), &background);
   RECT shadowRect = toolbar;
   OffsetRect(&shadowRect, 0, 4);
   renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(shadowRect), 12, 12), shadow.Get());
@@ -4479,6 +4616,14 @@ void CaptureOverlay::DrawToolbar() {
   }
   renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(toolbar), 12, 12), background.Get());
   if (useToolbarMask) renderTarget_->PopLayer();
+  background->SetColor(D2D1::ColorF(.70f, .81f, .96f, .31f));
+  renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(ToD2D(toolbar), 12, 12), background.Get(), 1);
+  if (!longCaptureMode_) {
+    background->SetColor(D2D1::ColorF(.70f, .81f, .96f, .57f));
+    for (float dx : {8.5f, 13.5f}) for (float dy : {-5.f, 0.f, 5.f})
+      renderTarget_->FillEllipse({{toolbar.left + dx, toolbar.top + kToolbarSelectHeight * .5f + dy},
+                                   1.25f, 1.25f}, background.Get());
+  }
   if (longCaptureMode_) {
     if (scrollCapturing_) DrawCapturingBar(toolbar);
     else {
@@ -4487,25 +4632,60 @@ void CaptureOverlay::DrawToolbar() {
     }
     return;
   }
-  const auto drawPalette = [&](const RECT& rect) {
-    if (!HasArea(rect, 2)) return;
-    const std::array<D2D1_COLOR_F, 6> colors{{
-        D2D1::ColorF(.96f, .20f, .25f, 1), D2D1::ColorF(1.0f, .65f, .16f, 1),
-        D2D1::ColorF(.98f, .88f, .20f, 1), D2D1::ColorF(.20f, .78f, .40f, 1),
-        D2D1::ColorF(.18f, .55f, .95f, 1), D2D1::ColorF(.63f, .28f, .88f, 1)}};
-    const int width = std::max(1, static_cast<int>(rect.right - rect.left));
-    for (size_t index = 0; index < colors.size(); ++index) {
-      ComPtr<ID2D1SolidColorBrush> brush;
-      renderTarget_->CreateSolidColorBrush(colors[index], &brush);
-      const int left = rect.left + static_cast<int>(index) * width / static_cast<int>(colors.size());
-      const int right = rect.left + static_cast<int>(index + 1) * width / static_cast<int>(colors.size());
-      renderTarget_->FillRectangle(D2D1::RectF(static_cast<float>(left), static_cast<float>(rect.top),
-                                                static_cast<float>(right), static_cast<float>(rect.bottom)),
-                                   brush.Get());
+  const auto drawPalette = [&](const ColorSetting& current, bool fill) {
+    // Match the sample to its meaning: ink outlines, solid fills and text.
+    // Use the same shape and hit box for the custom color and all presets.
+    const bool hollow = !fill && tool_ != Tool::Text;
+    const bool square = tool_ == Tool::Rectangle;
+    ComPtr<ID2D1SolidColorBrush> swatch, outline;
+    renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.9f, .95f, 1, 1), &outline);
+    renderTarget_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &swatch);
+    if (!swatch || !outline) return;
+    const auto sample = [&](const RECT& rect, ID2D1Brush* color, bool selected, bool dark) {
+      const float x = (rect.left + rect.right) * .5f, y = (rect.top + rect.bottom) * .5f;
+      const auto box = [&](float r) {
+        return D2D1::RoundedRect({x - r, y - r, x + r, y + r}, r * .36f, r * .36f);
+      };
+      const auto ring = [&](ID2D1Brush* brush, float r, float weight) {
+        if (square) renderTarget_->DrawRoundedRectangle(box(r), brush, weight);
+        else renderTarget_->DrawEllipse({{x,y}, r,r}, brush, weight);
+      };
+      if (hollow) ring(color, 5.75f, 2.8f);
+      else if (square) renderTarget_->FillRoundedRectangle(box(7), color);
+      else renderTarget_->FillEllipse({{x,y}, 7,7}, color);
+      if (dark) {
+        outline->SetOpacity(.45f);
+        ring(outline.Get(), 7.25f, 1);
+        if (hollow) ring(outline.Get(), 4.25f, 1);
+        outline->SetOpacity(1);
+      }
+      if (selected) ring(outline.Get(), 9, 1.4f);
+    };
+    bool presetSelected = false;
+    for (size_t i = 0; i < kPresetColors.size(); ++i) {
+      const bool selected = (current.rgba >> 8) == (kPresetColors[i] >> 8);
+      presetSelected |= selected;
+      swatch->SetColor(ColorFromSetting(ColorSetting{kPresetColors[i]}));
+      sample(fill ? ToolbarFillPresetRect(i) : ToolbarPresetRect(i), swatch.Get(),
+             selected, kPresetColors[i] == 0x111111FF);
     }
-    ComPtr<ID2D1SolidColorBrush> outline;
-    renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.86f, .92f, 1.0f, 1), &outline);
-    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(ToD2D(rect), 4, 4), outline.Get(), 1.0f);
+    const RECT more = fill ? ToolbarFillMoreColorRect() : ToolbarMoreColorRect();
+    const D2D1_GRADIENT_STOP colors[] = {
+        {0, D2D1::ColorF(0xFF5A5F)}, {.25f, D2D1::ColorF(0xFFCA28)},
+        {.5f, D2D1::ColorF(0x42DC82)}, {.75f, D2D1::ColorF(0x4CB8FF)},
+        {1, D2D1::ColorF(0xBD77FF)}};
+    ComPtr<ID2D1GradientStopCollection> stops;
+    ComPtr<ID2D1LinearGradientBrush> spectrum;
+    const float y = (more.top + more.bottom) * .5f;
+    if (SUCCEEDED(renderTarget_->CreateGradientStopCollection(colors, ARRAYSIZE(colors), &stops)) &&
+        SUCCEEDED(renderTarget_->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties({more.left + 3.0f, y}, {more.right - 3.0f, y}),
+            stops.Get(), &spectrum))) {
+      sample(more, spectrum.Get(), !presetSelected, false);
+    } else {
+      swatch->SetColor(ColorFromSetting(current));
+      sample(more, swatch.Get(), !presetSelected, false);
+    }
   };
 
   ComPtr<ID2D1SolidColorBrush> tileFill;
@@ -4519,20 +4699,24 @@ void CaptureOverlay::DrawToolbar() {
   for (size_t index = 0; index < toolButtons_.size(); ++index) {
     const auto& button = toolButtons_[index];
     const RECT item = ToolbarToolRect(index);
-    const bool selected = button.tool == tool_;
-    drawFlatTile(item, selected ? D2D1::ColorF(.12f, .55f, .95f, .95f)
-                                : D2D1::ColorF(.11f, .14f, .19f, .95f), 9.0f);
-    DrawToolIcon(button.tool, item, button.tool == tool_);
+    const bool selected = button.tool == tool_ && !(longPreview_ && longPreviewStage_ == LongPreviewStage::Crop);
+    const bool hover = !drawing_ && !toolbarDragging_ && Contains(item, currentPoint_);
+    if (selected || hover) {
+      drawFlatTile(item, selected ? D2D1::ColorF(.12f, .36f, .60f, 1)
+                                 : D2D1::ColorF(.27f, .36f, .48f, .64f), 8);
+      if (selected) {
+        tileFill->SetColor(D2D1::ColorF(.43f, .80f, 1, .85f));
+        renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(ToD2D(item), 8, 8), tileFill.Get(), 1);
+      }
+    }
+    DrawToolIcon(button.tool, item, selected);
   }
   const RECT copy = ToolbarCopyRect();
   const RECT save = ToolbarSaveRect();
   ComPtr<ID2D1SolidColorBrush> separator;
   renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.27f, .34f, .45f, .85f), &separator);
-  renderTarget_->DrawLine({static_cast<float>(copy.left - 10),
-                           static_cast<float>(toolbar.top + kBarUtilityStrip + 10)},
-                          {static_cast<float>(copy.left - 10),
-                           static_cast<float>(toolbar.top + kBarUtilityStrip + 44)},
-                          separator.Get(), 1.0f);
+  const float divider = (IsBurstSession() ? copy : ToolbarLongEntryRect()).left - 7.f;
+  renderTarget_->DrawLine({divider, copy.top + 4.f}, {divider, copy.bottom - 4.f}, separator.Get(), 1);
   if (longPreview_ && longPreviewStage_ == LongPreviewStage::Crop) {
     ComPtr<ID2D1SolidColorBrush> neutral;
     renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.11f, .14f, .19f, .98f), &neutral);
@@ -4569,101 +4753,17 @@ void CaptureOverlay::DrawToolbar() {
   }
 
   if (HasSizeControl()) {
-    const RECT slider = SizeSliderRect();
-    ComPtr<ID2D1SolidColorBrush> track, knob, sizeIcon;
-    renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.27f, .31f, .39f, 1), &track);
-    renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.22f, .67f, 1.0f, 1), &knob);
-    renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.70f, .76f, .85f, 1), &sizeIcon);
-    const float minimum = tool_ == Tool::Text ? 8.0f :
-                          (tool_ == Tool::MosaicBrush ? 4.0f : 1.0f);
-    const float maximum = tool_ == Tool::MosaicBrush ? 256.0f :
-                          (tool_ == Tool::Text ? 256.0f : 128.0f);
-    const float ratio = std::clamp((ActiveSize() - minimum) / (maximum - minimum), 0.0f, 1.0f);
-    const float centerY = (slider.top + slider.bottom) / 2.0f;
-    renderTarget_->FillEllipse({{static_cast<float>(toolbar.left + 28), centerY}, 3.0f, 3.0f}, sizeIcon.Get());
-    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(
-        D2D1::RectF(static_cast<float>(slider.left), centerY - 2,
-                    static_cast<float>(slider.right), centerY + 2), 2, 2), track.Get());
-    const float knobX = slider.left + ratio * (slider.right - slider.left);
-    renderTarget_->FillEllipse({{knobX, centerY}, 7, 7}, knob.Get());
-    if (ActiveColor()) {
-      drawPalette(ToolbarMoreColorRect());
-      for (size_t i = 0; i < kPresetColors.size(); ++i) {
-        const RECT swatch = ToolbarPresetRect(i);
-        ComPtr<ID2D1SolidColorBrush> colorBrush, outline;
-        renderTarget_->CreateSolidColorBrush(ColorFromSetting(ColorSetting{kPresetColors[i]}), &colorBrush);
-        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.78f, .84f, .94f, 1), &outline);
-        renderTarget_->FillEllipse({{(swatch.left + swatch.right) / 2.0f,
-                                     (swatch.top + swatch.bottom) / 2.0f}, 8, 8}, colorBrush.Get());
-        if ((ActiveColor()->rgba & 0xFFFFFF00u) == (kPresetColors[i] & 0xFFFFFF00u))
-          renderTarget_->DrawEllipse({{(swatch.left + swatch.right) / 2.0f,
-                                         (swatch.top + swatch.bottom) / 2.0f}, 9, 9}, outline.Get(), 2);
-      }
-    }
+    DrawSlider(PropertyAction::Size, SizeSliderRect());
+    if (const auto* color = ActiveColor()) drawPalette(*color, false);
   }
 
   for (const PropertyButton& button : PropertyButtons()) {
-    if (button.action == PropertyAction::FillColor && button.rect.right - button.rect.left > kToolbarPropertySize) {
-      drawPalette(ToolbarFillMoreColorRect());
-      const ShapeSetting* shape = ActiveShape();
-      for (size_t i = 0; i < kPresetColors.size(); ++i) {
-        const RECT swatch = ToolbarFillPresetRect(i);
-        ComPtr<ID2D1SolidColorBrush> colorBrush, outline;
-        renderTarget_->CreateSolidColorBrush(ColorFromSetting(ColorSetting{kPresetColors[i]}), &colorBrush);
-        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.78f, .84f, .94f, 1), &outline);
-        renderTarget_->FillEllipse({{(swatch.left + swatch.right) / 2.0f,
-                                     (swatch.top + swatch.bottom) / 2.0f}, 6, 6}, colorBrush.Get());
-        if (shape && (shape->fill.rgba & 0xFFFFFF00u) == (kPresetColors[i] & 0xFFFFFF00u)) {
-          renderTarget_->DrawEllipse({{(swatch.left + swatch.right) / 2.0f,
-                                       (swatch.top + swatch.bottom) / 2.0f}, 8, 8}, outline.Get(), 2);
-        }
-      }
+    if (button.action == PropertyAction::FillColor) {
+      if (const auto* shape = ActiveShape()) drawPalette(shape->fill, true);
       continue;
     }
     if (button.slider) {
-      const float value = button.action == PropertyAction::Opacity ? ActiveOpacity()
-                         : button.action == PropertyAction::FillOpacity ? ActiveFillOpacity()
-                         : button.action == PropertyAction::MosaicStrength ? ActiveMosaicStrength()
-                         : ActiveMosaicFeather();
-      const MosaicStyle activeMosaicStyle = ActiveMosaic() ? ActiveMosaic()->style : config_.mosaicStyle;
-      const float minimum = button.action == PropertyAction::MosaicStrength
-                                ? (activeMosaicStyle == MosaicStyle::Blur ? 1.0f : 2.0f)
-                                : 0.0f;
-      const float maximum = button.action == PropertyAction::MosaicStrength
-                                ? (activeMosaicStyle == MosaicStyle::Blur ? 64.0f : 128.0f)
-                            : button.action == PropertyAction::MosaicFeather ? 32.0f
-                                : 1.0f;
-      const float ratio = std::clamp((value - minimum) / std::max(1.0f, maximum - minimum), 0.0f, 1.0f);
-      const float centerY = (button.rect.top + button.rect.bottom) / 2.0f;
-      if (button.action == PropertyAction::MosaicFeather) {
-        // Shares the secondary-row size-control slot, so mirror that slider's
-        // look exactly: grey edge-to-edge track, blue knob, and a glyph in the
-        // spot where the size slider paints its dot.
-        ComPtr<ID2D1SolidColorBrush> sizeTrack, sizeKnob;
-        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.27f, .31f, .39f, 1), &sizeTrack);
-        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.22f, .67f, 1.0f, 1), &sizeKnob);
-        DrawPropertyIcon(PropertyAction::MosaicFeather,
-                         {toolbar.left + 20, static_cast<int>(centerY) - 8,
-                          toolbar.left + 36, static_cast<int>(centerY) + 8});
-        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(
-            D2D1::RectF(static_cast<float>(button.rect.left), centerY - 2,
-                        static_cast<float>(button.rect.right), centerY + 2), 2, 2), sizeTrack.Get());
-        const float knobX = static_cast<float>(button.rect.left) +
-                            ratio * (button.rect.right - button.rect.left);
-        renderTarget_->FillEllipse({{knobX, centerY}, 7, 7}, sizeKnob.Get());
-        continue;
-      }
-      ComPtr<ID2D1SolidColorBrush> sliderTrack, sliderFill, sliderKnob;
-      renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.22f, .28f, .37f, 1), &sliderTrack);
-      renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.24f, .67f, 1.0f, 1), &sliderFill);
-      renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.82f, .91f, 1.0f, 1), &sliderKnob);
-      renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(
-          D2D1::RectF(static_cast<float>(button.rect.left + 5), centerY - 2,
-                      static_cast<float>(button.rect.right - 5), centerY + 2), 2, 2), sliderTrack.Get());
-      const float knobX = static_cast<float>(button.rect.left + 5) + ratio * (button.rect.right - button.rect.left - 10);
-      renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(
-          D2D1::RectF(static_cast<float>(button.rect.left + 5), centerY - 2, knobX, centerY + 2), 2, 2), sliderFill.Get());
-      renderTarget_->FillEllipse({{knobX, centerY}, 6, 6}, sliderKnob.Get());
+      DrawSlider(button.action, button.rect);
       continue;
     }
     bool enabled = false;
@@ -4679,7 +4779,7 @@ void CaptureOverlay::DrawToolbar() {
       const ShapeSetting* shape = ActiveShape(); enabled = shape && shape->fillOpacity > 0.0f;
     }
 
-    const float radius = button.pill ? 16.0f : 9.0f;
+    const float radius = 8.0f;
     if (button.pill) {
       drawFlatTile(button.rect, enabled ? D2D1::ColorF(.12f, .55f, .95f, .98f)
                                         : D2D1::ColorF(.11f, .14f, .19f, .98f), radius);
@@ -4688,7 +4788,7 @@ void CaptureOverlay::DrawToolbar() {
         renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.29f, .35f, .44f, 1.0f), &outline);
         renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(ToD2D(button.rect), radius, radius), outline.Get(), 1.0f);
       }
-      DrawText(button.label, ToD2D(button.rect), 10,
+      DrawText(button.label, ToD2D(button.rect), 12,
                enabled ? D2D1::ColorF(.98f, .99f, 1.0f, 1.0f)
                        : D2D1::ColorF(.77f, .83f, .92f, 1.0f));
     } else {
@@ -4708,9 +4808,9 @@ RECT CaptureOverlay::ToolbarLongEntryRect() const {
 
 RECT CaptureOverlay::ToolbarLongUpRect() const {
   const RECT toolbar = ToolbarRect();
-  return {toolbar.left + kToolbarMargin, toolbar.top + kBarUtilityStrip + 9,
+  return {toolbar.left + kToolbarMargin, toolbar.top + kToolbarMargin,
           toolbar.left + kToolbarMargin + kToolbarToolSize,
-          toolbar.top + kBarUtilityStrip + 9 + kToolbarToolSize};
+          toolbar.top + kToolbarMargin + kToolbarToolSize};
 }
 
 RECT CaptureOverlay::ToolbarLongRightRect() const {
@@ -4725,9 +4825,9 @@ RECT CaptureOverlay::ToolbarLongDownRect() const {
 
 RECT CaptureOverlay::ToolbarLongFinishRect() const {
   const RECT toolbar = ToolbarRect();
-  return {toolbar.left + kToolbarMargin, toolbar.top + kBarUtilityStrip + 9,
+  return {toolbar.left + kToolbarMargin, toolbar.top + kToolbarMargin,
           toolbar.left + kToolbarMargin + kToolbarLongFinish,
-          toolbar.top + kBarUtilityStrip + 9 + kToolbarToolSize};
+          toolbar.top + kToolbarMargin + kToolbarToolSize};
 }
 
 RECT CaptureOverlay::ToolbarLongCancelRect() const {
@@ -4765,7 +4865,15 @@ bool CaptureOverlay::HitLongCancel(POINT point) const {
 void CaptureOverlay::EnterLongCaptureMode() {
   if (scrollCapturing_ || IsBurstSession()) return;
   if (textEdit_) CommitTextInput();
+  SaveToolbar(editorToolbar_);
+  const RECT source = ToolbarRect();
   longCaptureMode_ = true;
+  // Keep the back/close buttons anchored while the direction bar contracts.
+  toolbarPositionSet_ = true;
+  toolbarPosition_ = {source.right - kToolbarLongWidth, source.top};
+  RECT collision{};
+  const RECT compact = ToolbarRect();
+  if (IntersectRect(&collision, &compact, &selection_)) toolbarPositionSet_ = false;
   selectedCommand_.reset();
   previewCommand_.reset();
   InvalidateRect(hwnd_, nullptr, FALSE);
@@ -4774,6 +4882,7 @@ void CaptureOverlay::EnterLongCaptureMode() {
 void CaptureOverlay::ExitLongCaptureMode() {
   if (scrollCapturing_) return;
   longCaptureMode_ = false;
+  RestoreToolbar(editorToolbar_);
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -4829,18 +4938,14 @@ void CaptureOverlay::DrawLongCaptureGlyph(const D2D1_RECT_F& rect) {
   // named local: a temporary ComPtr would leave the pen holding a freed style.
   const ComPtr<ID2D1StrokeStyle> rounded = RoundCapStyle(d2dFactory_.Get());
   const GlyphPen pen{renderTarget_.Get(), white.Get(), rounded.Get(), d2dFactory_.Get(),
-                     IconGrid::For(rect)};
-  // Folded document as one polygon, with fold seam, three text rules, and a
-  // continuation arrow riding clear of the page edge.
-  pen.Poly({{4.5f, 4}, {12.5f, 4}, {15.5f, 7}, {15.5f, 20}, {4.5f, 20}}, 1.4f, true);
-  pen.Line(12.5f, 4, 12.5f, 7, 1.05f);
-  pen.Line(12.5f, 7, 15.5f, 7, 1.05f);
-  pen.Line(7.2f, 10, 12.8f, 10, 1.05f);
-  pen.Line(7.2f, 13, 12.8f, 13, 1.05f);
-  pen.Line(7.2f, 16, 10.8f, 16, 1.05f);
-  pen.Line(18.8f, 7.2f, 18.8f, 15.6f, 1.75f);
-  pen.Line(16.2f, 13, 18.8f, 15.6f, 1.75f);
-  pen.Line(18.8f, 15.6f, 21.4f, 13, 1.75f);
+                     IconGrid::Toolbar(rect)};
+  pen.Poly({{8,21}, {6,21}, {5,20}, {5,4}, {6,3}, {15,3}, {19,7}, {19,20},
+            {18,21}, {16,21}}, 1.6f);
+  pen.Poly({{15,3}, {15,7}, {19,7}}, 1.5f);
+  pen.Line(12, 16, 12, 21);
+  pen.Poly({{9.5f,18.5f}, {12,21}, {14.5f,18.5f}});
+  white->SetColor(D2D1::ColorF(.47f, .83f, 1, 1));
+  for (float y : {8.5f,11.0f,13.5f}) pen.Line(8.5f, y, 15.5f, y, 1.35f);
 }
 
 // Direction chevrons for the three scroll buttons: a bold open ">"-style
@@ -4935,10 +5040,10 @@ void CaptureOverlay::DrawLongCaptureBar(const RECT& toolbar) {
   DrawScrollDirectionGlyph(ScrollDirection::Up, ToD2D(up));
   DrawScrollDirectionGlyph(ScrollDirection::Right, ToD2D(right));
   DrawScrollDirectionGlyph(ScrollDirection::Down, ToD2D(down));
-  DrawText(L"选择滚动方向 · Esc 返回",
-           D2D1::RectF(static_cast<float>(down.right + 10), static_cast<float>(toolbar.top),
-                       static_cast<float>(toolbar.right - 10), static_cast<float>(toolbar.bottom)),
-           11.5f, D2D1::ColorF(.62f, .68f, .78f, 1), DWRITE_TEXT_ALIGNMENT_TRAILING);
+  DrawText(L"选择滚动方向",
+           D2D1::RectF(static_cast<float>(down.right + 10), static_cast<float>(down.top),
+                       static_cast<float>(toolbar.right - kUtilityWidth), static_cast<float>(down.bottom)),
+           12.0f, D2D1::ColorF(.62f, .68f, .78f, 1), DWRITE_TEXT_ALIGNMENT_TRAILING);
 }
 
 void CaptureOverlay::DrawCapturingBar(const RECT& toolbar) {
@@ -4952,9 +5057,9 @@ void CaptureOverlay::DrawCapturingBar(const RECT& toolbar) {
   const wchar_t* hint = scrollEnded_ ? L"已到底部 · Enter 完成 · Esc 取消"
                                      : L"Enter 完成 · Esc 取消";
   DrawText(hint,
-           D2D1::RectF(static_cast<float>(cancel.right + 10), static_cast<float>(toolbar.top),
-                       static_cast<float>(toolbar.right - 10), static_cast<float>(toolbar.bottom)),
-           11.5f, D2D1::ColorF(.62f, .68f, .78f, 1), DWRITE_TEXT_ALIGNMENT_TRAILING);
+           D2D1::RectF(static_cast<float>(cancel.right + 10), static_cast<float>(cancel.top),
+                       static_cast<float>(toolbar.right - 10), static_cast<float>(cancel.bottom)),
+           12.0f, D2D1::ColorF(.62f, .68f, .78f, 1), DWRITE_TEXT_ALIGNMENT_TRAILING);
 }
 
 void CaptureOverlay::BeginScrollCapture(ScrollDirection direction) {
@@ -5365,7 +5470,11 @@ void CaptureOverlay::FinishScrollCapture() {
   scrollPreviewHeight_ = 0;
   scrollPreviewOffset_ = 0;
   scrollHeight_ = 0;
+  SaveToolbar(captureToolbar_);
+  const RECT source = ToolbarRect();
   longCaptureMode_ = false;
+  toolbarPositionSet_ = true;
+  toolbarPosition_ = {source.right - ToolbarNormalWidth(), source.top};
   // Ending the capture only closes the stitching session: the result is
   // presented in a preview float window where it can be cropped, annotated,
   // decorated and either exported or sent back for another pass.
@@ -5416,7 +5525,6 @@ void CaptureOverlay::EnterLongPreview() {
   longThumbDragging_ = false;
   longThumbGrabOffset_ = 0.0f;
   tool_ = Tool::Pen;
-  longPreviewTool_ = Tool::Pen;
   textPlacementReleasePending_ = false;
   longPreviewDrag_ = LongPreviewDrag::None;
   longCropChanged_ = false;
@@ -5433,27 +5541,8 @@ void CaptureOverlay::EnterLongPreview() {
   longPreviewAnimStart_ = std::chrono::steady_clock::now();
   longPreviewStageProgress_ = 0.0f;
   longPreviewStageAnimStart_ = longPreviewAnimStart_;
-  // Initial placement: the compact palette docks at the screen's right edge,
-  // vertically centered.  Only when the image is so wide that the bar would
-  // cover it does the bar keep wherever it currently sits.
-  {
-    const D2D1_RECT_F viewport = LongPreviewViewportRect();
-    const float imageRight = LongPreviewImageOrigin().x +
-        static_cast<float>(longCaptureResult_->width) * LongPreviewScale();
-    const int barWidth = ToolbarCurrentWidth();
-    const int barHeight = kToolbarEditHeight;
-    const int left = static_cast<int>(viewport.right) - 12 - barWidth;
-    const int minTop = static_cast<int>(viewport.top) + 8;
-    const int maxTop = std::max(minTop, static_cast<int>(viewport.bottom) - barHeight - 8);
-    const int top = std::clamp(
-        static_cast<int>(std::lround(viewport.top +
-            (viewport.bottom - viewport.top - barHeight) * 0.5f)),
-        minTop, maxTop);
-    if (left >= static_cast<int>(std::lround(imageRight)) + 12) {
-      toolbarPositionSet_ = true;
-      toolbarPosition_ = {left, top};
-    }
-  }
+  // Preserve the source bar's anchor on entry. The expanded work-area
+  // clamp accounts for the added property rows and the wider editor.
   SetTimer(hwnd_, kLongPreviewTimer, 16, nullptr);
   SetFocus(hwnd_);
   InvalidateRect(hwnd_, nullptr, FALSE);
@@ -5483,6 +5572,9 @@ void CaptureOverlay::AdvanceLongPreviewAnimation() {
 // the same non-linear ease as the window entrance.
 void CaptureOverlay::BeginLongPreviewStage(LongPreviewStage stage) {
   if (!longPreview_ || longPreviewStage_ == stage) return;
+  if (textEdit_) CommitTextInput();
+  selectedCommand_.reset();
+  tooltipVisible_ = false;
   longPreviewStage_ = stage;
   longPreviewDrag_ = LongPreviewDrag::None;
   longPreviewStageProgress_ = 0.0f;
@@ -5525,6 +5617,7 @@ void CaptureOverlay::ExitLongPreviewToBar() {
   }
   longResumePending_ = true;
   longCaptureMode_ = true;
+  RestoreToolbar(captureToolbar_);
   scrollEnded_ = false;
   scrollStuckCount_ = 0;
   scrollLastShift_ = 0;
@@ -5799,32 +5892,8 @@ void CaptureOverlay::DrawLongPreview() {
       }
     }
   }
-  DrawLongToolbar();
   DrawLongPreviewThumb();
-}
-
-// The long-review bar is a compact two-row palette: icon-only crop and
-// pattern tools fill a five-wide grid, copy/save take the last two cells.
-// While a crop is active the bottom row swaps to cancel/apply.
-void CaptureOverlay::DrawLongToolbar() {
-  // Long-capture review deliberately reuses the normal editor bar so every
-  // annotation tool (including Text/Select) and every property control stays
-  // available after stitching.
   DrawToolbar();
-}
-
-RECT CaptureOverlay::LongToolbarButtonRect(int index) const {
-  const RECT toolbar = ToolbarRect();
-  const int column = index % kLongBarButtonsPerRow;
-  const int row = index / kLongBarButtonsPerRow;
-  const int left = toolbar.left + 12 + column * (kLongPreviewToolSize + kLongPreviewToolGap);
-  const int top = toolbar.top + kBarUtilityStrip + 12 + row * (kLongPreviewToolSize + kLongPreviewToolGap);
-  return {left, top, left + kLongPreviewToolSize, top + kLongPreviewToolSize};
-}
-
-bool CaptureOverlay::HitLongToolbarButton(int index, POINT point) const {
-  const RECT rect = LongToolbarButtonRect(index);
-  return PtInRect(&rect, point) != FALSE;
 }
 
 // Minimap anchored to the long-review palette so it visually groups with the
@@ -5865,7 +5934,8 @@ RECT CaptureOverlay::LongPreviewThumbRect() const {
   if (aboveTop >= viewportTop + 8) {
     return {left, aboveTop, left + width, aboveTop + height};
   }
-  const int belowTop = std::clamp(static_cast<int>(toolbar.bottom) + 14, viewportTop + 8,
+  // Anchor to the maximum footprint so changing tools does not move the minimap.
+  const int belowTop = std::clamp(static_cast<int>(toolbar.top) + kToolbarEditHeight + 14, viewportTop + 8,
                                   std::max(viewportTop + 8, viewportBottom - height - 8));
   return {left, belowTop, left + width, belowTop + height};
 }
@@ -6347,58 +6417,13 @@ CaptureOverlay::SelectionAdjustment CaptureOverlay::HitLongCommandAdjustment(Poi
   return HitCommandAdjustment(image, LongPreviewScale());
 }
 
-void CaptureOverlay::ContinueLongCommandAdjustment(POINT point) {
-  if (!selectedCommand_ || !commandBeforeAdjust_ || !longCaptureResult_) return;
-  const PointF image = LongPreviewToImage(point);
-  const float dx = image.x - longPreviewDragStart_.x;
-  const float dy = image.y - longPreviewDragStart_.y;
-  if (ContinueLineAdjustment({dx, dy},
-        {0.0f, 0.0f, static_cast<float>(longCaptureResult_->width),
-         static_cast<float>(longCaptureResult_->height)})) return;
-  RectF next = selectedCommandBeforeBounds_;
-  const bool left = commandAdjustment_ == SelectionAdjustment::Left ||
-                    commandAdjustment_ == SelectionAdjustment::TopLeft ||
-                    commandAdjustment_ == SelectionAdjustment::BottomLeft;
-  const bool right = commandAdjustment_ == SelectionAdjustment::Right ||
-                     commandAdjustment_ == SelectionAdjustment::TopRight ||
-                     commandAdjustment_ == SelectionAdjustment::BottomRight;
-  const bool top = commandAdjustment_ == SelectionAdjustment::Top ||
-                   commandAdjustment_ == SelectionAdjustment::TopLeft ||
-                   commandAdjustment_ == SelectionAdjustment::TopRight;
-  const bool bottom = commandAdjustment_ == SelectionAdjustment::Bottom ||
-                      commandAdjustment_ == SelectionAdjustment::BottomLeft ||
-                      commandAdjustment_ == SelectionAdjustment::BottomRight;
-  const float imageWidth = static_cast<float>(longCaptureResult_->width);
-  const float imageHeight = static_cast<float>(longCaptureResult_->height);
-  if (commandAdjustment_ == SelectionAdjustment::Move) {
-    const float width = next.right - next.left;
-    const float height = next.bottom - next.top;
-    next.left = std::clamp(selectedCommandBeforeBounds_.left + dx, 0.0f, imageWidth - width);
-    next.top = std::clamp(selectedCommandBeforeBounds_.top + dy, 0.0f, imageHeight - height);
-    next.right = next.left + width;
-    next.bottom = next.top + height;
-  } else {
-    if (left) next.left = std::clamp(selectedCommandBeforeBounds_.left + dx, 0.0f,
-                                     next.right - 4.0f);
-    if (right) next.right = std::clamp(selectedCommandBeforeBounds_.right + dx,
-                                       next.left + 4.0f, imageWidth);
-    if (top) next.top = std::clamp(selectedCommandBeforeBounds_.top + dy, 0.0f,
-                                   next.bottom - 4.0f);
-    if (bottom) next.bottom = std::clamp(selectedCommandBeforeBounds_.bottom + dy,
-                                         next.top + 4.0f, imageHeight);
-  }
-  EditCommand updated = *commandBeforeAdjust_;
-  TransformCommand(updated, selectedCommandBeforeBounds_, next);
-  document_.Replace(*selectedCommand_, std::move(updated));
-}
-
 void CaptureOverlay::DrawLongCommandHandles() {
   DrawCommandHandlesTransformed(LongPreviewImageOrigin(), LongPreviewScale());
 }
 
 void CaptureOverlay::BeginLongCrop() {
   if (!longCaptureResult_) return;
-  longPreviewStage_ = LongPreviewStage::Crop;
+  BeginLongPreviewStage(LongPreviewStage::Crop);
   // Re-entering crop starts from the currently active region (the committed
   // crop when one exists, the full stitched image otherwise) so the user
   // can grow the rectangle to bring grayed-out strips back.
@@ -6492,7 +6517,7 @@ void CaptureOverlay::RebuildLongMosaicPixels() {
   }
   image->bgra = longMosaicBase_;
   if (mosaics.empty()) {
-    longMosaicBase_.clear();  // last mosaic gone: drop the pristine copy too
+    if (!document_.CanRedo()) longMosaicBase_.clear();
   } else {
     ApplyMosaics(image->bgra, image->width, image->height, image->stride, mosaics);
   }
@@ -6500,17 +6525,14 @@ void CaptureOverlay::RebuildLongMosaicPixels() {
   EnsureLongPreviewTiles();
 }
 
-// The bar stays the bar after a long capture: tool buttons, zoom slider and
-// copy/save first, bar-drag for the rest of the strip, then stage gestures
-// (crop handles / annotation) over the image.
+// Keep the hit order aligned with painting: toolbar above minimap above image.
 void CaptureOverlay::LongPreviewGestureStart(POINT point) {
-  if (!longCaptureResult_ || longPreviewAnimating_ ||
-      longPreviewStageProgress_ < 1.0f) return;
+  if (!longCaptureResult_ || longPreviewAnimating_) return;
 
   if (textEdit_) {
     // Clicking the current text moves the caret. Clicking elsewhere commits it
     // first; the pending-release gate below then prevents accidental chaining.
-    if (TryPositionTextCaret(point)) return;
+    if (!Contains(ToolbarRect(), point) && TryPositionTextCaret(point)) return;
     CommitTextInput();
   }
 
@@ -6531,12 +6553,7 @@ void CaptureOverlay::LongPreviewGestureStart(POINT point) {
     return;
   }
 
-  if (HasSizeControl() && Contains(SizeSliderRect(), point)) {
-    sizeSliderDragging_ = true;
-    SetCapture(hwnd_);
-    SetSizeFromSlider(point);
-    return;
-  }
+  if (BeginSlider(point)) return;
   if (HitTestToolbarMoreColor(point)) {
     ChooseActiveColor();
     return;
@@ -6547,16 +6564,6 @@ void CaptureOverlay::LongPreviewGestureStart(POINT point) {
   }
   if (HitTestToolbarFillMoreColor(point)) {
     ChooseFillColor();
-    return;
-  }
-  for (const PropertyButton& button : PropertyButtons()) {
-    if (!button.slider || !Contains(button.rect, point)) continue;
-    propertySliderDragging_ = button.action;
-    SetCapture(hwnd_);
-    if (button.action == PropertyAction::Opacity) SetOpacityFromSlider(point, button.rect);
-    else if (button.action == PropertyAction::FillOpacity) SetFillOpacityFromSlider(point, button.rect);
-    else if (button.action == PropertyAction::MosaicStrength) SetMosaicStrengthFromSlider(point, button.rect);
-    else if (button.action == PropertyAction::MosaicFeather) SetMosaicFeatherFromSlider(point, button.rect);
     return;
   }
   if (auto preset = HitTestColorPreset(point)) {
@@ -6620,91 +6627,12 @@ void CaptureOverlay::LongPreviewGestureStart(POINT point) {
     }
     return;
   }
-  if (longPreviewStage_ != LongPreviewStage::Annotate) return;
-
-  const Tool hitFilter = longPreviewTool_ == Tool::Select ? Tool::Select : longPreviewTool_;
-  std::optional<size_t> hit = HitLongCommand(image, hitFilter);
-  if (selectedCommand_) {
-    const EditCommand* selected = document_.At(*selectedCommand_);
-    if (selected && CommandMatchesTool(*selected, hitFilter) &&
-        HitLongCommandAdjustment(image) != SelectionAdjustment::None) hit = selectedCommand_;
+  if (longPreviewStage_ == LongPreviewStage::View) {
+    if (image.x < 0 || image.y < 0 || image.x >= longCaptureResult_->width ||
+        image.y >= longCaptureResult_->height) return;
+    BeginLongPreviewStage(LongPreviewStage::Annotate);
   }
-
-  if (longPreviewTool_ == Tool::Text && textPlacementReleasePending_ && !hit) {
-    selectedCommand_.reset();
-    commandAdjustment_ = SelectionAdjustment::None;
-    commandBeforeAdjust_.reset();
-    textPlacementReleasePending_ = false;
-    InvalidateRect(hwnd_, nullptr, FALSE);
-    return;
-  }
-
-  if (hit) {
-    textPlacementReleasePending_ = false;
-    selectedCommand_ = *hit;
-    commandAdjustment_ = HitLongCommandAdjustment(image);
-    if (commandAdjustment_ == SelectionAdjustment::None)
-      commandAdjustment_ = SelectionAdjustment::Move;
-    if (const EditCommand* command = document_.At(*selectedCommand_)) {
-      commandBeforeAdjust_ = *command;
-      selectedCommandBeforeBounds_ = CommandBounds(*command);
-    }
-    drawing_ = true;
-    longPreviewDrag_ = LongPreviewDrag::CommandAdjust;
-    longPreviewDragStart_ = image;
-    dragStart_ = point;
-    currentPoint_ = point;
-    SetCapture(hwnd_);
-    InvalidateRect(hwnd_, nullptr, FALSE);
-    return;
-  }
-
-  selectedCommand_.reset();
-  commandAdjustment_ = SelectionAdjustment::None;
-  commandBeforeAdjust_.reset();
-  if (longPreviewTool_ == Tool::Select) {
-    InvalidateRect(hwnd_, nullptr, FALSE);
-    return;
-  }
-  if (longPreviewTool_ == Tool::Text) {
-    BeginTextInput(point);
-    return;
-  }
-
-  drawing_ = true;
-  longPreviewDrag_ = LongPreviewDrag::Annotate;
-  dragStart_ = point;
-  longPreviewDragStart_ = image;
-  currentPoint_ = point;
-  SetCapture(hwnd_);
-  const float maxWidth = static_cast<float>(longCaptureResult_->width);
-  const float maxHeight = static_cast<float>(longCaptureResult_->height);
-  const PointF local{std::clamp(image.x, 0.0f, maxWidth), std::clamp(image.y, 0.0f, maxHeight)};
-  if (longPreviewTool_ == Tool::Pen) {
-    penLastSampleTime_ = std::chrono::steady_clock::now();
-    penWidthScale_ = 1.0f;
-    previewCommand_ = PenCommand{{local}, config_.pen, {penWidthScale_}};
-  } else if (longPreviewTool_ == Tool::MosaicBrush) {
-    previewCommand_ = MosaicCommand{true, {local}, {}, config_.mosaicStyle,
-                                    config_.mosaicBrushSize, config_.mosaicPixelSize,
-                                    config_.mosaicBlurRadius, 0.0f};
-  } else if (longPreviewTool_ == Tool::MosaicRectangle) {
-    previewCommand_ = MosaicCommand{false, {}, {local.x, local.y, local.x, local.y},
-                                    config_.mosaicStyle, config_.mosaicBrushSize,
-                                    config_.mosaicPixelSize, config_.mosaicBlurRadius,
-                                    config_.mosaicFeather >= 0.0f
-                                        ? config_.mosaicFeather
-                                        : RectMosaicFeather(config_.mosaicStyle, config_.mosaicPixelSize,
-                                                            config_.mosaicBlurRadius)};
-  } else {
-    ShapeKind kind = longPreviewTool_ == Tool::Rectangle ? ShapeKind::Rectangle
-                     : longPreviewTool_ == Tool::Ellipse ? ShapeKind::Ellipse
-                     : longPreviewTool_ == Tool::Line ? ShapeKind::Line : ShapeKind::Arrow;
-    ShapeSetting style = kind == ShapeKind::Rectangle ? config_.rectangle
-                         : kind == ShapeKind::Ellipse ? config_.ellipse
-                         : ShapeSetting{kind == ShapeKind::Line ? config_.line : config_.arrow, {}, 0};
-    previewCommand_ = ShapeCommand{kind, local, local, style};
-  }
+  BeginEditGesture(point);
 }
 
 void CaptureOverlay::LongPreviewGestureMove(POINT point) {
@@ -6713,41 +6641,8 @@ void CaptureOverlay::LongPreviewGestureMove(POINT point) {
   // Crop gestures started on the minimap stay in minimap coordinates.
   const PointF image = longCropOnThumb_ ? LongThumbToImage(point)
                                         : LongPreviewToImage(point);
-  if (longPreviewDrag_ == LongPreviewDrag::CommandAdjust) {
-    ContinueLongCommandAdjustment(point);
-    InvalidateRect(hwnd_, nullptr, FALSE);
-    return;
-  }
   if (longPreviewDrag_ == LongPreviewDrag::Annotate) {
-    if (!previewCommand_ || !longCaptureResult_) return;
-    const PointF local{std::clamp(image.x, 0.0f, static_cast<float>(longCaptureResult_->width)),
-                       std::clamp(image.y, 0.0f, static_cast<float>(longCaptureResult_->height))};
-    if (auto* pen = std::get_if<PenCommand>(&*previewCommand_)) {
-      const float distance = pen->points.empty()
-                                 ? 0.0f
-                                 : std::hypot(local.x - pen->points.back().x,
-                                              local.y - pen->points.back().y);
-      if (pen->points.empty() || distance >= 1.25f) {
-        const auto now = std::chrono::steady_clock::now();
-        const float elapsed = std::clamp(std::chrono::duration<float>(now - penLastSampleTime_).count(),
-                                         0.004f, 0.12f);
-        const float targetScale = PenWidthScaleForSpeed(distance / elapsed);
-        const float smoothing = std::clamp(elapsed * 18.0f, 0.16f, 0.55f);
-        penWidthScale_ = std::lerp(penWidthScale_, targetScale, smoothing);
-        pen->points.push_back(local);
-        pen->widthScales.push_back(penWidthScale_);
-        penLastSampleTime_ = now;
-      }
-    } else if (auto* shape = std::get_if<ShapeCommand>(&*previewCommand_)) {
-      shape->end = ConstrainShapeEnd(shape->kind, shape->start, local,
-          {0.0f, 0.0f, static_cast<float>(longCaptureResult_->width),
-           static_cast<float>(longCaptureResult_->height)},
-          (GetKeyState(VK_SHIFT) & 0x8000) != 0);
-    } else if (auto* mosaic = std::get_if<MosaicCommand>(&*previewCommand_)) {
-      if (mosaic->brush) mosaic->points.push_back(local);
-      else mosaic->bounds = NormalizeRect(longPreviewDragStart_, local);
-    }
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    ContinueEditGesture(point);
     return;
   }
   if (!longCaptureResult_) return;
@@ -6801,27 +6696,11 @@ void CaptureOverlay::LongPreviewGestureMove(POINT point) {
 
 void CaptureOverlay::LongPreviewGestureEnd(POINT point) {
   if (longPreviewDrag_ == LongPreviewDrag::None) return;
-  if (longPreviewDrag_ == LongPreviewDrag::CommandAdjust) {
-    LongPreviewGestureMove(point);
-    // Moving/scaling a mosaic must re-bake its pixels from the pristine base.
-    if (selectedCommand_) {
-      const EditCommand* command = document_.At(*selectedCommand_);
-      if (command && std::holds_alternative<MosaicCommand>(*command)) RebuildLongMosaicPixels();
-    }
-    commandAdjustment_ = SelectionAdjustment::None;
-    commandBeforeAdjust_.reset();
-  } else if (longPreviewDrag_ == LongPreviewDrag::Annotate) {
-    LongPreviewGestureMove(point);
-    if (previewCommand_) {
-      if (auto* mosaic = std::get_if<MosaicCommand>(&*previewCommand_)) {
-        CommitLongMosaic(*mosaic);
-      } else {
-        document_.Add(std::move(*previewCommand_));
-      }
-    }
-    previewCommand_.reset();
+  if (longPreviewDrag_ == LongPreviewDrag::Annotate) {
+    EndEditGesture(point);
+    return;
   }
-  drawing_ = false;
+  LongPreviewGestureMove(point);
   longPreviewDrag_ = LongPreviewDrag::None;
   longCropOnThumb_ = false;
   if (GetCapture() == hwnd_) ReleaseCapture();
@@ -6935,12 +6814,12 @@ void CaptureOverlay::DrawScrollPreviewPanel() {
 void CaptureOverlay::UpdateTooltip(POINT point) {
   tooltipVisible_ = false;
   tooltipText_.clear();
-  if (!editing_) return;
+  if (!editing_ || drawing_ || toolbarDragging_ || propertySliderDragging_) return;
   if (longPreview_) {
     if (Contains(ToolbarLongEntryRect(), point)) {
       tooltipText_ = L"裁剪"; tooltipVisible_ = true; return;
     }
-    if (HitLongThumb(point)) {
+    if (!Contains(ToolbarRect(), point) && HitLongThumb(point)) {
       tooltipText_ = L"拖动定位"; tooltipVisible_ = true; return;
     }
     if (longPreviewStage_ == LongPreviewStage::Crop) {
@@ -6979,18 +6858,26 @@ void CaptureOverlay::UpdateTooltip(POINT point) {
   if (HitCopy(point)) { tooltipText_ = L"复制到剪贴板"; tooltipVisible_ = true; return; }
   if (HitSave(point)) { tooltipText_ = L"保存为图片"; tooltipVisible_ = true; return; }
   if (HitLongEntry(point)) { tooltipText_ = L"长截图"; tooltipVisible_ = true; return; }
-  if (HitUtilityBack(point)) { tooltipText_ = L"返回选区"; tooltipVisible_ = true; return; }
+  if (HitUtilityBack(point)) {
+    tooltipText_ = !longPreview_ ? L"返回选区" :
+        longPreviewStage_ == LongPreviewStage::View ? L"返回滚动方向" : L"返回长截图预览";
+    tooltipVisible_ = true; return;
+  }
   if (HitUtilityClose(point)) { tooltipText_ = L"退出截图"; tooltipVisible_ = true; return; }
   if (HasSizeControl() && Contains(SizeSliderRect(), point)) {
-    tooltipText_ = tool_ == Tool::MosaicBrush ? L"画笔尺寸" : tool_ == Tool::Text ? L"文字大小" : L"描边尺寸";
+    tooltipText_ = tool_ == Tool::MosaicBrush ? L"画笔直径（像素）" : tool_ == Tool::Text ? L"字号（像素）" : L"线宽（像素）";
     tooltipVisible_ = true; return;
   }
   if (HitTestColorPreset(point)) return;  // palette dots intentionally have no tooltip
-  if (HitTestToolbarMoreColor(point)) { tooltipText_ = L"更多颜色"; tooltipVisible_ = true; return; }
+  if (HitTestToolbarMoreColor(point)) {
+    tooltipText_ = tool_ == Tool::Text ? L"自定义文字色" : L"自定义描边色";
+    tooltipVisible_ = true; return;
+  }
   if (HitTestFillColorPreset(point)) return;  // fill palette dots intentionally have no tooltip
-  if (HitTestToolbarFillMoreColor(point)) { tooltipText_ = L"更多颜色"; tooltipVisible_ = true; return; }
+  if (HitTestToolbarFillMoreColor(point)) { tooltipText_ = L"自定义填充色"; tooltipVisible_ = true; return; }
   if (const auto property = HitTestProperty(point)) {
     switch (*property) {
+      case PropertyAction::Size: tooltipText_ = L"尺寸"; break;
       case PropertyAction::Color: tooltipText_ = L"更多颜色"; break;
       case PropertyAction::Opacity: tooltipText_ = L"透明度"; break;
       case PropertyAction::FillToggle: tooltipText_ = L"填充开关"; break;
@@ -7014,7 +6901,7 @@ void CaptureOverlay::UpdateTooltip(POINT point) {
 }
 
 void CaptureOverlay::DrawTooltip() {
-  if (!tooltipVisible_ || tooltipText_.empty()) return;
+  if (!tooltipVisible_ || tooltipText_.empty() || drawing_ || toolbarDragging_ || propertySliderDragging_) return;
   const RECT toolbar = ToolbarRect();
   const int width = std::clamp(static_cast<int>(tooltipText_.size()) * 14 + 24, 76, 280);
   const int height = 28;
@@ -7036,9 +6923,18 @@ void CaptureOverlay::DrawText(std::wstring_view text, const D2D1_RECT_F& rect, f
                               D2D1_COLOR_F color, DWRITE_TEXT_ALIGNMENT alignment,
                               DWRITE_FONT_WEIGHT weight) {
   ComPtr<IDWriteTextFormat> format;
-  if (FAILED(dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, weight,
+  static const wchar_t* const uiFamily = [this]() {
+    ComPtr<IDWriteFontCollection> fonts;
+    UINT32 index = 0;
+    BOOL found = FALSE;
+    if (SUCCEEDED(dwriteFactory_->GetSystemFontCollection(&fonts)) &&
+        SUCCEEDED(fonts->FindFamilyName(L"MiSans", &index, &found)) && found) return L"MiSans";
+    return L"Microsoft YaHei UI";
+  }();
+  if (FAILED(dwriteFactory_->CreateTextFormat(uiFamily, nullptr, weight,
       DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &format))) return;
   format->SetTextAlignment(alignment); format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
   ComPtr<ID2D1SolidColorBrush> brush; renderTarget_->CreateSolidColorBrush(color, &brush);
   renderTarget_->DrawTextW(text.data(), static_cast<UINT32>(text.size()), format.Get(), rect, brush.Get());
 }
@@ -7052,51 +6948,42 @@ std::optional<Tool> CaptureOverlay::HitTestTool(POINT point) const {
 
 std::vector<CaptureOverlay::PropertyButton> CaptureOverlay::PropertyButtons() const {
   const RECT toolbar = ToolbarRect();
-  int x = toolbar.left + 12;
-  const int top = toolbar.top + kToolbarPropertyTop;
-  const int bottom = top + kToolbarSecondaryHeight;
   std::vector<PropertyButton> result;
-  auto add = [&](PropertyAction action, std::wstring label, bool pill = false, bool slider = false,
-                 int customWidth = 0) {
-    const int width = customWidth > 0 ? customWidth : pill ? kToolbarPillWidth : kToolbarPropertySize;
-    result.push_back({action, {x, top, x + width, bottom}, std::move(label), pill, slider});
-    x += width + kToolbarPropertyGap;
+  if (tool_ == Tool::Select || (longPreview_ && longPreviewStage_ == LongPreviewStage::Crop)) return result;
+  const LONG mainY = toolbar.top + kToolbarSecondaryTop;
+  const LONG extraY = toolbar.top + kToolbarPropertyTop;
+  const LONG palette = ToolbarMoreColorRect().left;
+  const LONG paletteEnd = palette + kSwatchGap +
+      static_cast<LONG>(kPresetColors.size() + 1) * kToolbarPresetStep;
+  const auto row = [](LONG left, LONG right, LONG top) {
+    return RECT{left, top, right, top + kToolbarSecondaryHeight};
   };
-  if (tool_ == Tool::Select) return result;
+  const auto opacity = [&](PropertyAction action, LONG top) {
+    result.push_back({action, row(paletteEnd + kToolbarToolGap, toolbar.right - 8, top), L"", false, true});
+  };
+  const auto toggle = [&](PropertyAction action, LONG x, LONG top, const wchar_t* label) {
+    result.push_back({action, row(x, x + kToolbarPillWidth, top), label, true});
+  };
   if (tool_ == Tool::MosaicBrush || tool_ == Tool::MosaicRectangle) {
     const MosaicStyle style = ActiveMosaic() ? ActiveMosaic()->style : config_.mosaicStyle;
-    add(PropertyAction::MosaicStyle, style == MosaicStyle::Pixel ? L"像素" : L"模糊", true);
-    add(PropertyAction::MosaicStrength, L"", false, true, 180);
-    if (tool_ == Tool::MosaicRectangle) {
-      // The feather control lives on the secondary control row, using the very
-      // same slot the other tools use for their size slider.
-      const RECT secondary = SizeSliderRect();
-      result.push_back({PropertyAction::MosaicFeather, secondary, L"", false, true});
-    }
+    if (tool_ == Tool::MosaicRectangle)
+      result.push_back({PropertyAction::MosaicFeather, SizeSliderRect(), L"", false, true});
+    result.push_back({PropertyAction::MosaicStrength, row(palette, paletteEnd, mainY), L"", false, true});
+    toggle(PropertyAction::MosaicStyle, paletteEnd + kToolbarToolGap, mainY, style == MosaicStyle::Pixel ? L"像素" : L"模糊");
     return result;
   }
-  add(PropertyAction::Opacity, L"", false, true, 140);
+  opacity(PropertyAction::Opacity, mainY);
   if (tool_ == Tool::Text) {
-    add(PropertyAction::TextOrientation, ActiveTextStyle()->vertical ? L"竖排" : L"横排", true);
-    add(PropertyAction::TextShadow, ActiveTextStyle()->shadow ? L"阴影开" : L"阴影关", true);
-  } else if (tool_ == Tool::Rectangle || tool_ == Tool::Ellipse) {
-    const ShapeSetting* shape = ActiveShape();
-    add(PropertyAction::FillToggle, shape && shape->fillOpacity > 0.0f ? L"填充开" : L"填充关", true);
-    if (shape && shape->fillOpacity > 0.0f) {
-      add(PropertyAction::FillColor, L"填充颜色");
-      add(PropertyAction::FillOpacity, L"", false, true, 140);
-    }
-  }
-  if ((tool_ == Tool::Rectangle || tool_ == Tool::Ellipse) && ActiveFillOpacity() > 0.0f) {
-    constexpr int kFillPresetWidth = 9 * 18;
-    bool afterFillColor = false;
-    for (PropertyButton& button : result) {
-      if (button.action == PropertyAction::FillColor) {
-        button.rect.right += kFillPresetWidth;
-        afterFillColor = true;
-      } else if (afterFillColor) {
-        OffsetRect(&button.rect, kFillPresetWidth, 0);
-      }
+    toggle(PropertyAction::TextOrientation, toolbar.left + 8, extraY,
+           ActiveTextStyle()->vertical ? L"竖排" : L"横排");
+    toggle(PropertyAction::TextShadow, toolbar.left + 8 + kToolbarPillWidth + kToolbarPropertyGap,
+           extraY, ActiveTextStyle()->shadow ? L"阴影开" : L"阴影关");
+  } else if (const auto* shape = ActiveShape()) {
+    const bool filling = shape->fillOpacity > 0 || propertySliderDragging_ == PropertyAction::FillOpacity;
+    toggle(PropertyAction::FillToggle, toolbar.left + 8, extraY, filling ? L"填充开" : L"填充关");
+    if (filling) {
+      result.push_back({PropertyAction::FillColor, row(palette, paletteEnd, extraY), L"填充颜色"});
+      opacity(PropertyAction::FillOpacity, extraY);
     }
   }
   return result;
@@ -7112,8 +6999,7 @@ std::optional<CaptureOverlay::PropertyAction> CaptureOverlay::HitTestProperty(PO
 
 void CaptureOverlay::ActivateProperty(PropertyAction action) {
   switch (action) {
-    case PropertyAction::SizeDown: AdjustActiveSize(-1.0f); break;
-    case PropertyAction::SizeUp: AdjustActiveSize(1.0f); break;
+    case PropertyAction::Size: break;
     case PropertyAction::Color: ChooseActiveColor(); break;
     case PropertyAction::Opacity: CycleActiveOpacity(); break;
     case PropertyAction::FillColor: ChooseFillColor(); break;
@@ -7361,27 +7247,6 @@ void CaptureOverlay::SetActiveMosaicStrength(float value) {
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void CaptureOverlay::SetOpacityFromSlider(POINT point, const RECT& slider) {
-  const float ratio = std::clamp((point.x - slider.left - 5.0f) /
-                                 std::max(1.0f, static_cast<float>(slider.right - slider.left - 10)), 0.0f, 1.0f);
-  SetActiveOpacity(ratio);
-}
-
-void CaptureOverlay::SetFillOpacityFromSlider(POINT point, const RECT& slider) {
-  const float ratio = std::clamp((point.x - slider.left - 5.0f) /
-                                 std::max(1.0f, static_cast<float>(slider.right - slider.left - 10)), 0.0f, 1.0f);
-  SetActiveFillOpacity(ratio);
-}
-
-void CaptureOverlay::SetMosaicStrengthFromSlider(POINT point, const RECT& slider) {
-  const bool blur = (ActiveMosaic() ? ActiveMosaic()->style : config_.mosaicStyle) == MosaicStyle::Blur;
-  const float minimum = blur ? 1.0f : 2.0f;
-  const float maximum = blur ? 64.0f : 128.0f;
-  const float ratio = std::clamp((point.x - slider.left - 5.0f) /
-                                 std::max(1.0f, static_cast<float>(slider.right - slider.left - 10)), 0.0f, 1.0f);
-  SetActiveMosaicStrength(std::round(minimum + ratio * (maximum - minimum)));
-}
-
 float CaptureOverlay::ActiveMosaicFeather() const {
   if (const MosaicCommand* mosaic = ActiveMosaic()) {
     if (!mosaic->brush) return mosaic->feather;
@@ -7400,7 +7265,6 @@ void CaptureOverlay::SetActiveMosaicFeather(float value) {
   if (MosaicCommand* mosaic = ActiveMosaic()) {
     if (mosaic->brush) return;
     mosaic->feather = value;
-    if (longPreview_) RebuildLongMosaicPixels();
   } else {
     config_.mosaicFeather = value;
   }
@@ -7408,36 +7272,21 @@ void CaptureOverlay::SetActiveMosaicFeather(float value) {
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void CaptureOverlay::SetMosaicFeatherFromSlider(POINT point, const RECT& slider) {
-  const float ratio = std::clamp((point.x - slider.left - 5.0f) /
-                                 std::max(1.0f, static_cast<float>(slider.right - slider.left - 10)), 0.0f, 1.0f);
-  SetActiveMosaicFeather(std::round(ratio * 32.0f));
-}
-
 bool CaptureOverlay::HasSizeControl() const {
-  return tool_ != Tool::Select && tool_ != Tool::MosaicRectangle;
+  return tool_ != Tool::Select && tool_ != Tool::MosaicRectangle &&
+         !(longPreview_ && longPreviewStage_ == LongPreviewStage::Crop);
 }
 
 RECT CaptureOverlay::SizeSliderRect() const {
   const RECT toolbar = ToolbarRect();
-  return {toolbar.left + 44, toolbar.top + kBarUtilityStrip + 57,
-          toolbar.left + 170, toolbar.top + kBarUtilityStrip + 79};
-}
-
-void CaptureOverlay::SetSizeFromSlider(POINT point) {
-  if (!HasSizeControl()) return;
-  const RECT slider = SizeSliderRect();
-  const float ratio = std::clamp((point.x - slider.left) /
-                                 static_cast<float>(slider.right - slider.left), 0.0f, 1.0f);
-  const float minimum = tool_ == Tool::Text ? 8.0f :
-                        (tool_ == Tool::MosaicBrush ? 4.0f : 1.0f);
-  const float maximum = tool_ == Tool::MosaicBrush ? 256.0f :
-                        (tool_ == Tool::Text ? 256.0f : 128.0f);
-  SetActiveSize(std::round(minimum + ratio * (maximum - minimum)));
+  const LONG top = toolbar.top + kToolbarSecondaryTop;
+  const LONG paletteWidth = kSwatchGap + static_cast<LONG>(kPresetColors.size() + 1) * kToolbarPresetStep;
+  const LONG width = (toolbar.right - toolbar.left - 16 - paletteWidth - 2 * kToolbarToolGap) / 2;
+  return {toolbar.left + 8, top, toolbar.left + 8 + width, top + kToolbarSecondaryHeight};
 }
 
 std::optional<size_t> CaptureOverlay::HitTestColorPreset(POINT point) const {
-  if (!const_cast<CaptureOverlay*>(this)->ActiveColor()) return std::nullopt;
+  if (!HasSizeControl() || !const_cast<CaptureOverlay*>(this)->ActiveColor()) return std::nullopt;
   for (size_t i = 0; i < kPresetColors.size(); ++i) {
     if (Contains(ToolbarPresetRect(i), point)) return i;
   }
@@ -7445,7 +7294,7 @@ std::optional<size_t> CaptureOverlay::HitTestColorPreset(POINT point) const {
 }
 
 std::optional<size_t> CaptureOverlay::HitTestFillColorPreset(POINT point) const {
-  if ((tool_ != Tool::Rectangle && tool_ != Tool::Ellipse) || ActiveFillOpacity() <= 0.0f) return std::nullopt;
+  if (!HasSizeControl() || ActiveFillOpacity() <= 0.0f) return std::nullopt;
   for (size_t i = 0; i < kPresetColors.size(); ++i) {
     if (Contains(ToolbarFillPresetRect(i), point)) return i;
   }

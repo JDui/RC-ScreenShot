@@ -82,9 +82,7 @@ class EditorDocument {
   std::span<const EditCommand> Commands() const { return {commands_.data(), cursor_}; }
   EditCommand* At(size_t index);
   const EditCommand* At(size_t index) const;
-  // Shifts every visible command by (dx, dy).  Used when a long capture is
-  // cropped: annotations recorded in the old image coordinates must follow
-  // the surviving pixels into the new origin.
+  // Rebase all commands, including redo history, when the crop origin changes.
   void Translate(float dx, float dy);
 
  private:

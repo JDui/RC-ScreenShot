@@ -14,7 +14,8 @@ bool SameRect(const RECT& a, const RECT& b) {
 }
 
 bool ReadBounds(IUIAutomationElement* element, RECT& bounds) {
-  if (!element || FAILED(element->get_CurrentBoundingRectangle(&bounds))) return false;
+  if (!element || (FAILED(element->get_CachedBoundingRectangle(&bounds)) &&
+                   FAILED(element->get_CurrentBoundingRectangle(&bounds)))) return false;
   return !IsEmptyRect(bounds);
 }
 
@@ -39,32 +40,43 @@ std::vector<UnitCandidate> UiaDetector::Detect(HWND rootWindow, POINT screenPoin
   ComPtr<IUIAutomationTreeWalker> walker;
   if (FAILED(automation->get_ControlViewWalker(&walker)) || !walker) return {};
 
+  // Retrieve each child and its bounds in a single provider call.
+  ComPtr<IUIAutomationCacheRequest> cache;
+  if (FAILED(automation->CreateCacheRequest(&cache)) ||
+      FAILED(cache->AddProperty(UIA_BoundingRectanglePropertyId))) cache.Reset();
   struct PendingElement {
     ComPtr<IUIAutomationElement> element;
     int depth = 0;
   };
   std::vector<PendingElement> pending{{root, 0}};
   std::vector<RECT> bounds;
-  size_t visited = 0;
+  RECT rootBounds{};
+  if (SUCCEEDED(root->get_CurrentBoundingRectangle(&rootBounds)) && Contains(rootBounds, screenPoint))
+    bounds.push_back(rootBounds);
+  size_t visited = 1;
   while (!pending.empty() && visited < kMaximumVisitedElements && !stopToken.stop_requested()) {
     PendingElement current = std::move(pending.back());
     pending.pop_back();
-    ++visited;
-    RECT currentBounds{};
-    if (ReadBounds(current.element.Get(), currentBounds) && Contains(currentBounds, screenPoint))
-      bounds.push_back(currentBounds);
     if (current.depth >= kMaximumDepth) continue;
 
     ComPtr<IUIAutomationElement> child;
-    if (FAILED(walker->GetFirstChildElement(current.element.Get(), &child))) continue;
+    if (!cache || FAILED(walker->GetFirstChildElementBuildCache(current.element.Get(), cache.Get(), &child))) {
+      if (FAILED(walker->GetFirstChildElement(current.element.Get(), &child))) continue;
+    }
     size_t siblings = 0;
     while (child && siblings++ < kMaximumSiblingsPerBranch &&
-           visited + pending.size() < kMaximumVisitedElements && !stopToken.stop_requested()) {
+           visited < kMaximumVisitedElements && !stopToken.stop_requested()) {
+      ++visited;
       RECT childBounds{};
-      if (ReadBounds(child.Get(), childBounds) && Contains(childBounds, screenPoint))
+      if (ReadBounds(child.Get(), childBounds) && Contains(childBounds, screenPoint)) {
+        bounds.push_back(childBounds);
         pending.push_back({child, current.depth + 1});
+      }
+      if (stopToken.stop_requested()) break;
       ComPtr<IUIAutomationElement> next;
-      if (FAILED(walker->GetNextSiblingElement(child.Get(), &next))) break;
+      if (!cache || FAILED(walker->GetNextSiblingElementBuildCache(child.Get(), cache.Get(), &next))) {
+        if (FAILED(walker->GetNextSiblingElement(child.Get(), &next))) break;
+      }
       child = std::move(next);
     }
   }

@@ -1,5 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-  <title>文字工具</title>
-  <path d="M4.5 8V5.5h11V8M10 5.5v13M7 18.5h6"/>
-  <path d="M19.5 9v9.5M18 9h3M18 18.5h3" stroke-width="1.55"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <title>文字</title>
+  <path d="M3.5 8V5h12v3M6.5 19h6" stroke-width="1.8"/>
+  <path d="M9.5 5v14" stroke-width="2.5"/>
+  <path d="M19.5 4v16M18 4h3m-3 16h3" stroke="#78D4FF" stroke-width="1.5"/>
 </svg>

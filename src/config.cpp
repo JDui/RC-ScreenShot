@@ -451,13 +451,27 @@ std::filesystem::path ConfigStore::ResolveOutputDirectory(const AppConfig& confi
   return directory.is_absolute() ? directory : executableDirectory_ / directory;
 }
 
+// Stable names for punctuation keys, independent of localized key names.
+// Shift is stored as a modifier, e.g. the tilde key displays as Shift+`.
+struct SymbolKey { UINT vk; wchar_t base, shifted; };
+static constexpr SymbolKey kSymbols[] = {
+    {VK_OEM_3, L'`', L'~'}, {VK_OEM_MINUS, L'-', L'_'}, {VK_OEM_PLUS, L'=', L'+'},
+    {VK_OEM_4, L'[', L'{'}, {VK_OEM_6, L']', L'}'}, {VK_OEM_5, L'\\', L'|'},
+    {VK_OEM_1, L';', L':'}, {VK_OEM_7, L'\'', L'"'}, {VK_OEM_COMMA, L',', L'<'},
+    {VK_OEM_PERIOD, L'.', L'>'}, {VK_OEM_2, L'/', L'?'}};
+
+bool IsSymbolKey(UINT vk) {
+  for (const auto& key : kSymbols) if (key.vk == vk) return true;
+  return false;
+}
+
 std::wstring FormatHotkey(const HotkeySetting& hotkey) {
   std::wstring text;
   if (hotkey.modifiers & MOD_CONTROL) text += L"Ctrl+";
   if (hotkey.modifiers & MOD_ALT) text += L"Alt+";
   if (hotkey.modifiers & MOD_SHIFT) text += L"Shift+";
   if (hotkey.modifiers & MOD_WIN) text += L"Win+";
-  if (hotkey.virtualKey == VK_OEM_5) return text + L"\\";
+  for (const auto& key : kSymbols) if (hotkey.virtualKey == key.vk) return text + key.base;
   wchar_t keyName[64]{};
   const UINT scan = MapVirtualKeyW(hotkey.virtualKey, MAPVK_VK_TO_VSC) << 16;
   if (GetKeyNameTextW(static_cast<LONG>(scan), keyName, 64)) text += keyName;
@@ -470,14 +484,20 @@ bool ParseHotkeyText(std::wstring_view text, HotkeySetting& out) {
   std::transform(normalized.begin(), normalized.end(), normalized.begin(), towlower);
   out = {};
   out.modifiers = MOD_NOREPEAT;
+  out.virtualKey = 0;
   const auto trim = [](std::wstring value) {
     const auto first = value.find_first_not_of(L" \t\r\n");
     if (first == std::wstring::npos) return std::wstring{};
     const auto last = value.find_last_not_of(L" \t\r\n");
     return value.substr(first, last - first + 1);
   };
-  const auto parseKey = [](const std::wstring& token, UINT& virtualKey) {
-    if (token == L"\\") { virtualKey = VK_OEM_5; return true; }
+  const auto parseKey = [&](const std::wstring& token, UINT& virtualKey) {
+    if (token.size() == 1) for (const auto& key : kSymbols) {
+      if (token[0] != key.base && token[0] != key.shifted) continue;
+      if (token[0] == key.shifted) out.modifiers |= MOD_SHIFT;
+      virtualKey = key.vk;
+      return true;
+    }
     if (token.size() == 1 && token[0] >= L'a' && token[0] <= L'z') {
       virtualKey = token[0] - L'a' + 'A'; return true;
     }
@@ -509,17 +529,19 @@ bool ParseHotkeyText(std::wstring_view text, HotkeySetting& out) {
   };
   size_t start = 0;
   while (start < normalized.size()) {
-    const size_t end = normalized.find(L'+', start);
+    const size_t end = start + 1 == normalized.size() ? std::wstring::npos : normalized.find(L'+', start);
     const std::wstring token = trim(normalized.substr(start, end == std::wstring::npos ? end : end - start));
     if (token == L"ctrl" || token == L"control") out.modifiers |= MOD_CONTROL;
     else if (token == L"alt") out.modifiers |= MOD_ALT;
     else if (token == L"shift") out.modifiers |= MOD_SHIFT;
     else if (token == L"win" || token == L"windows") out.modifiers |= MOD_WIN;
-    else if (!parseKey(token, out.virtualKey)) return false;
+    else if (out.virtualKey || !parseKey(token, out.virtualKey)) return false;
     if (end == std::wstring::npos) break;
+    if (end + 1 == normalized.size() || out.virtualKey) return false;
     start = end + 1;
   }
-  return out.virtualKey != 0 && (out.modifiers & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN));
+  return out.virtualKey != 0 && (IsSymbolKey(out.virtualKey) ||
+      (out.modifiers & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN)));
 }
 
 }  // namespace rc

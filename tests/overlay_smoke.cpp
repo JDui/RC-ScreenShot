@@ -90,6 +90,27 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
       drag({180, 110}, {270, 150});
       const auto* shape = shapeAt(index);
       if (!shape || !pointsMatch(shape->start, {140, 70}) || !pointsMatch(shape->end, {230, 160})) return 31;
+      if (tool == 'R') {
+        // Adjust the screenshot's top-left border, rather than the graphic:
+        // both document endpoints follow the screen-space shift.
+        shift(false);
+        SendMessageW(window, WM_KEYDOWN, 'V', 0);
+        drag({40, 40}, {50, 50});
+        shape = shapeAt(index);
+        if (!shape || !pointsMatch(shape->start, {130, 60}) ||
+            !pointsMatch(shape->end, {220, 150})) return 50;
+        drag({50, 50}, {40, 40});
+        shape = shapeAt(index);
+        if (!shape || !pointsMatch(shape->start, {140, 70}) ||
+            !pointsMatch(shape->end, {230, 160})) return 51;
+        // A second rectangle from the same top-left must not mutate the first.
+        const float originalWidth = shape->style.stroke.width;
+        SendMessageW(window, WM_KEYDOWN, 'R', 0);
+        const size_t secondIndex = overlay.DocumentForTest().Size();
+        drag({180, 110}, {270, 150});
+        if (overlay.DocumentForTest().Size() != secondIndex + 1 ||
+            !matches(index, {140, 70}, {230, 160}, originalWidth)) return 52;
+      }
       shift(false);
       index = overlay.DocumentForTest().Size();
       drag({340, 110}, {430, 150});
@@ -110,6 +131,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
                           * 12 / 3.14159265358979323846f;
       if (std::abs(ticks - 1.0f) > 0.001f) return 33;
       shift(false);
+      // A body click arms selection; the following drag then adjusts the
+      // existing line instead of starting another line.
+      drag({240, 130}, {240, 130});
       // The first endpoint can cross the other endpoint without scaling the stroke.
       const float width = shape->style.stroke.width;
       drag({180, 110}, {170, 170});
@@ -124,7 +148,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
       const rc::PointF horizontal{movedTip.x + 130, movedTip.y + 80};
       if (!matches(index, {130, 130}, horizontal, width)) return 36;
       // Select uses the same endpoints as the matching drawing tool.
+      const RECT toolbarBeforeSelect = overlay.ToolbarRectForTest();
       SendMessageW(window, WM_KEYDOWN, 'V', 0);
+      const RECT toolbarAfterSelect = overlay.ToolbarRectForTest();
+      if (toolbarBeforeSelect.left != toolbarAfterSelect.left ||
+          toolbarBeforeSelect.top != toolbarAfterSelect.top) return 49;
       drag({290, 170}, {170, 100});
       const rc::PointF vertical{horizontal.x - 120, horizontal.y - 70};
       if (!matches(index, {130, 130}, vertical, width)) return 37;
@@ -152,6 +180,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
           !matches(index, {140, 140}, {constrained.x + 10, constrained.y + 10}, width)) return 42;
       // Full-width lines can move along the edge without changing length or
       // yielding a selected endpoint to the screenshot's resize border.
+      // Select the newly created line in place before adjusting its endpoint.
+      drag({190, 145}, {190, 145});
       drag({180, 150}, {40, 150});
       drag({200, 140}, {520, 150});
       if (!matches(index + 1, {0, 110}, {480, 110}, width)) return 46;
@@ -212,16 +242,33 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
     if (overlay.DocumentForTest().Size() != 2 ||
         !strokePointsMatch(0, {140, 80}, {220, 140}) ||
         !strokePointsMatch(1, {180, 110}, {200, 90})) return 19;
-    // Select can still move the first stroke from an unoccluded interior point.
-    SendMessageW(overlay.hwnd(), WM_KEYDOWN, 'V', 0);
+    // A click selects an existing stroke, while a click or micro-jitter in
+    // empty space does not create a one-point annotation.
+    const size_t beforeEmptyClick = overlay.DocumentForTest().Size();
+    drag({350, 220}, {350, 220});
+    drag({350, 220}, {351, 220});
+    if (overlay.DocumentForTest().Size() != beforeEmptyClick) return 24;
+    // Once selected by a click, the next drag adjusts the stroke instead of
+    // creating ink.  The screen-space delta is preserved in image coordinates.
+    drag({200, 135}, {200, 135});
     drag({200, 135}, {210, 145});
     if (overlay.DocumentForTest().Size() != 2 ||
-        !strokePointsMatch(0, {150, 90}, {230, 150})) return 20;
+        !strokePointsMatch(0, {150, 90}, {230, 150}) ||
+        !strokePointsMatch(1, {180, 110}, {200, 90})) return 25;
+    // Select can still move the second stroke directly with V.
+    SendMessageW(overlay.hwnd(), WM_KEYDOWN, 'V', 0);
+    // Clear any drawing-tool selection before the explicit V-mode drag.
+    drag({350, 220}, {350, 220});
+    drag({230, 140}, {240, 150});
+    if (overlay.DocumentForTest().Size() != 2 ||
+        !strokePointsMatch(0, {150, 90}, {230, 150}) ||
+        !strokePointsMatch(1, {190, 120}, {210, 100})) return 20;
     // Returning to either freehand tool releases the selection and its bounding box.
     SendMessageW(overlay.hwnd(), WM_KEYDOWN, brushKey, 0);
     drag({210, 145}, {230, 125});
     if (overlay.DocumentForTest().Size() != 3 ||
         !strokePointsMatch(0, {150, 90}, {230, 150}) ||
+        !strokePointsMatch(1, {190, 120}, {210, 100}) ||
         !strokePointsMatch(2, {170, 105}, {190, 85})) return 21;
     // Select also retains corner-handle resizing for existing ink.
     SendMessageW(overlay.hwnd(), WM_KEYDOWN, 'V', 0);
@@ -238,8 +285,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
                                          : std::get<rc::PenCommand>(resized).points;
     if (overlay.DocumentForTest().Size() != 3 || points.front().y >= 90.0f ||
         points.back().x <= 230.0f ||
-        !strokePointsMatch(1, {180, 110}, {200, 90}) ||
+        !strokePointsMatch(1, {190, 120}, {210, 100}) ||
         !strokePointsMatch(2, {170, 105}, {190, 85})) return 23;
+    // Drawing from just inside the image edge must remain possible; only the
+    // visible handle/outside border is reserved for selection adjustment.
+    SendMessageW(overlay.hwnd(), WM_KEYDOWN, brushKey, 0);
+    const size_t edgeIndex = overlay.DocumentForTest().Size();
+    drag({41, 90}, {60, 100});
+    if (overlay.DocumentForTest().Size() != edgeIndex + 1 ||
+        !strokePointsMatch(edgeIndex, {1, 50}, {20, 60})) return 26;
     return 0;
   }
   SendMessageW(overlay.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(524, 284));
@@ -409,12 +463,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
   // first color swatch then edit that command instead of changing defaults.
   SendMessageW(overlay.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(100, 100));
   SendMessageW(overlay.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(100, 100));
-  // The narrow 640x360 test desktop clamps the 620px toolbar to the lower
-  // work-area edge: top=222, size slider y=279..301, first swatch y=279..299.
-  SendMessageW(overlay.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(170, 290));
-  SendMessageW(overlay.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(170, 290));
-  SendMessageW(overlay.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(236, 290));
-  SendMessageW(overlay.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(236, 290));
+  // Use toolbar-relative property positions so top/bottom docking does not
+  // change the text size and first-preset hit tests.
+  const RECT textToolbar = overlay.ToolbarRectForTest();
+  const POINT textSizePoint{textToolbar.left + 70, textToolbar.top + 56};
+  const POINT textColorPoint{textToolbar.left + 180, textToolbar.top + 56};
+  SendMessageW(overlay.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON,
+               MAKELPARAM(textSizePoint.x, textSizePoint.y));
+  SendMessageW(overlay.hwnd(), WM_LBUTTONUP, 0,
+               MAKELPARAM(textSizePoint.x, textSizePoint.y));
+  SendMessageW(overlay.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON,
+               MAKELPARAM(textColorPoint.x, textColorPoint.y));
+  SendMessageW(overlay.hwnd(), WM_LBUTTONUP, 0,
+               MAKELPARAM(textColorPoint.x, textColorPoint.y));
   SendMessageW(overlay.hwnd(), WM_KEYDOWN, VK_RETURN, 0);
   MSG message{};
   for (int i = 0; i < 100 && !completed; ++i) {

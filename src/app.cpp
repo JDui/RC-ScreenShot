@@ -2,6 +2,7 @@
 
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <imm.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <windowsx.h>
@@ -45,98 +46,52 @@ constexpr int IDC_BURST_COUNT_PLUS = 2021;
 constexpr int IDC_BURST_INTERVAL_MINUS = 2022;
 constexpr int IDC_BURST_INTERVAL_PLUS = 2023;
 
-constexpr int kSettingsWidth = 820;
-constexpr int kSettingsHeight = 690;
+constexpr int kSettingsWidth = 748;
+constexpr int kSettingsHeight = 530;
+constexpr COLORREF kBackground = RGB(15, 18, 24);
+constexpr COLORREF kCardStart = RGB(25, 30, 39);
+constexpr COLORREF kCardBorder = RGB(44, 52, 66);
+constexpr COLORREF kControlFill = RGB(34, 41, 53);
+constexpr COLORREF kControlBorder = RGB(57, 68, 86);
+constexpr COLORREF kControlHover = RGB(42, 54, 71);
+constexpr COLORREF kControlHoverBorder = RGB(92, 123, 159);
+constexpr COLORREF kAccent = RGB(43, 118, 219);
+constexpr COLORREF kAccentHover = RGB(55, 134, 235);
+constexpr COLORREF kAccentPressed = RGB(35, 91, 174);
+constexpr COLORREF kAccentBorder = RGB(102, 173, 255);
+constexpr COLORREF kTextBright = RGB(244, 247, 252);
+constexpr COLORREF kTextNormal = RGB(222, 230, 242);
+constexpr COLORREF kTextLabel = RGB(198, 208, 224);
+constexpr COLORREF kTextDim = RGB(151, 167, 190);
 
-// Matte graphite-and-blue palette shared with the original floating toolbar.
-constexpr COLORREF kBackground = RGB(11, 16, 26);
-constexpr COLORREF kBackgroundEnd = RGB(14, 21, 34);
-constexpr COLORREF kCardStart = RGB(23, 33, 51);
-constexpr COLORREF kCardEnd = RGB(16, 24, 38);
-constexpr COLORREF kCardBorder = RGB(41, 55, 80);
-constexpr COLORREF kControlFill = RGB(27, 39, 59);
-constexpr COLORREF kControlBorder = RGB(47, 65, 95);
-constexpr COLORREF kControlHover = RGB(33, 47, 70);
-constexpr COLORREF kControlHoverBorder = RGB(72, 97, 138);
-constexpr COLORREF kAccent = RGB(76, 141, 255);
-constexpr COLORREF kAccentHover = RGB(96, 155, 255);
-constexpr COLORREF kAccentPressed = RGB(55, 110, 205);
-constexpr COLORREF kAccentBorder = RGB(132, 176, 255);
-constexpr COLORREF kTextBright = RGB(240, 246, 255);
-constexpr COLORREF kTextNormal = RGB(206, 216, 232);
-constexpr COLORREF kTextLabel = RGB(162, 182, 206);
-constexpr COLORREF kTextDim = RGB(120, 140, 168);
+constexpr RECT kShortcutCard{18, 60, 730, 210};
+constexpr RECT kOutputCard{18, 222, 422, 466};
+constexpr RECT kBehaviorCard{434, 222, 730, 466};
+constexpr RECT kQualityValue{346, 338, 404, 370};
+constexpr RECT QualitySliderRect() { return {136, 340, 332, 368}; }
 
-// Card geometry used by both control placement and WM_PAINT chrome.
-constexpr RECT kShortcutCard = {18, 92, 802, 276};
-constexpr RECT kOutputCard = {18, 292, 402, 530};
-constexpr RECT kEditorCard = {418, 292, 802, 530};
-constexpr RECT kBehaviorCard = {18, 546, 802, 628};
-
-RECT QualitySliderRect() {
-  return {130, 437, 330, 449};
-}
-
-// COLOR16 channel for GradientFill vertices.  Extracts the channel without
-// the narrowing intermediate casts that make GetXValue warn on constants.
-constexpr COLOR16 Channel16(COLORREF value, int shift) {
-  return static_cast<COLOR16>(((value >> shift) & 0xFF) << 8);
-}
-
-// Blend a flat tint through GDI's alpha compositor. A one-pixel 32-bit DIB is
-// stretched over the destination for simple translucent control fills.
-void BlendFill(HDC dc, const RECT& rect, COLORREF color, BYTE opacity) {
-  const int width = rect.right - rect.left;
-  const int height = rect.bottom - rect.top;
-  if (!dc || width <= 0 || height <= 0 || opacity == 0) return;
-
-  BITMAPINFO info{};
-  info.bmiHeader.biSize = sizeof(info.bmiHeader);
-  info.bmiHeader.biWidth = 1;
-  info.bmiHeader.biHeight = 1;
-  info.bmiHeader.biPlanes = 1;
-  info.bmiHeader.biBitCount = 32;
-  info.bmiHeader.biCompression = BI_RGB;
-  void* pixels = nullptr;
-  HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
-  HDC source = CreateCompatibleDC(dc);
-  if (!bitmap || !source || !pixels) {
-    if (source) DeleteDC(source);
-    if (bitmap) DeleteObject(bitmap);
-    HBRUSH fallback = CreateSolidBrush(color);
-    if (fallback) { FillRect(dc, &rect, fallback); DeleteObject(fallback); }
-    return;
-  }
-
-  *static_cast<DWORD*>(pixels) = 0xFF000000u |
-      (static_cast<DWORD>(GetRValue(color)) << 16) |
-      (static_cast<DWORD>(GetGValue(color)) << 8) |
-      static_cast<DWORD>(GetBValue(color));
-  HGDIOBJ oldBitmap = SelectObject(source, bitmap);
-  const BLENDFUNCTION blend{AC_SRC_OVER, 0, opacity, 0};
-  AlphaBlend(dc, rect.left, rect.top, width, height, source, 0, 0, 1, 1, blend);
-  SelectObject(source, oldBitmap);
-  DeleteDC(source);
-  DeleteObject(bitmap);
-}
-
-void DrawPanelButton(HDC dc, const RECT& rect, COLORREF fill, COLORREF border,
-                     int cornerRadius, BYTE opacity = 232) {
-  HRGN clip = CreateRoundRectRgn(rect.left, rect.top, rect.right + 1, rect.bottom + 1,
-                                 cornerRadius, cornerRadius);
+void DrawPanelButton(HDC dc, const RECT& rect, COLORREF fill, COLORREF border, int diameter) {
   const int saved = SaveDC(dc);
-  SelectClipRgn(dc, clip);
-  BlendFill(dc, rect, fill, opacity);
+  SelectObject(dc, GetStockObject(DC_BRUSH));
+  SelectObject(dc, GetStockObject(DC_PEN));
+  SetDCBrushColor(dc, fill);
+  SetDCPenColor(dc, border);
+  RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, diameter, diameter);
   RestoreDC(dc, saved);
-  DeleteObject(clip);
+}
 
-  HPEN pen = CreatePen(PS_SOLID, 1, border);
-  HGDIOBJ oldPen = SelectObject(dc, pen);
-  HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-  RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, cornerRadius, cornerRadius);
-  SelectObject(dc, oldPen);
-  SelectObject(dc, oldBrush);
-  DeleteObject(pen);
+const wchar_t* SettingsTypeface() {
+  LOGFONTW query{};
+  query.lfCharSet = DEFAULT_CHARSET;
+  wcscpy_s(query.lfFaceName, L"MiSans");
+  HDC dc = GetDC(nullptr);
+  bool available = false;
+  EnumFontFamiliesExW(dc, &query, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM flag) -> int {
+    *reinterpret_cast<bool*>(flag) = true;
+    return 0;
+  }, reinterpret_cast<LPARAM>(&available), 0);
+  ReleaseDC(nullptr, dc);
+  return available ? L"MiSans" : L"Microsoft YaHei UI";
 }
 
 bool IsToggleId(int id) {
@@ -190,14 +145,11 @@ bool IsSettingsEditId(int id) {
 
 RECT SettingsInputFrameRect(int id) {
   switch (id) {
-    // Borderless edits get a 1px-outset rounded frame from WM_PAINT; the
-    // owner-drawn hotkey buttons carry their own border so their entries just
-    // describe the button bounds for focus invalidation.
-    case IDC_HOTKEY_PRIMARY: return {42, 165, 388, 211};
-    case IDC_HOTKEY_SECONDARY: return {426, 165, 772, 211};
-    case IDC_BURST_COUNT: return {171, 224, 225, 256};
-    case IDC_BURST_INTERVAL: return {551, 224, 605, 256};
-    case IDC_OUTPUT: return {112, 370, 310, 404};
+    case IDC_HOTKEY_PRIMARY: return {154, 106, 356, 140};
+    case IDC_HOTKEY_SECONDARY: return {510, 106, 712, 140};
+    case IDC_BURST_COUNT: return {225, 158, 285, 190};
+    case IDC_BURST_INTERVAL: return {581, 158, 641, 190};
+    case IDC_OUTPUT: return {36, 292, 328, 324};
     default: return {};
   }
 }
@@ -262,7 +214,7 @@ bool Application::Initialize(std::span<wchar_t*> arguments, int, std::wstring& e
   mutex_ = CreateMutexW(nullptr, FALSE, L"Local\\RC-ScreenShot.Singleton.v1");
   if (!mutex_) { error = L"创建单实例互斥量失败。"; return false; }
   if (GetLastError() == ERROR_ALREADY_EXISTS) {
-    HWND existing = FindWindowW(kWindowClass, nullptr);
+    HWND existing = FindWindowExW(HWND_MESSAGE, nullptr, kWindowClass, nullptr);
     if (existing) {
       std::wstring command = HasArgument(arguments, L"--settings") ? L"--settings" : L"--capture";
       COPYDATASTRUCT data{1, static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)), command.data()};
@@ -321,6 +273,13 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
   if (taskbarCreated_ && message == taskbarCreated_) { AddTrayIcon(); return 0; }
   switch (message) {
     case WM_HOTKEY:
+      // A previously registered binding also has to be recordable.
+      if (HWND focus = GetFocus(); settingsWindow_ && focus && GetParent(focus) == settingsWindow_ &&
+          IsHotkeyId(GetDlgCtrlID(focus)) && HotkeyStateFor(focus).listening) {
+        HotkeyStateFor(focus).modifiers = LOWORD(lParam);
+        SendMessageW(focus, WM_KEYDOWN, HIWORD(lParam), 0);
+        return 0;
+      }
       if (static_cast<int>(wParam) == kHotkeyBase + 1) StartBurstCapture();
       else StartCapture();
       return 0;
@@ -352,7 +311,7 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case kCommandAutoStart:
           config_.launchAtLogin = !config_.launchAtLogin; UpdateAutoStart(); SaveConfig(); break;
         case kCommandAbout: {
-      std::wstring text = L"RC-ScreenShot 0.7.5\r\n\r\n原生 C++20 / DXGI / Direct2D 截图工具\r\n\r\n";
+          std::wstring text = L"RC-ScreenShot 0.7.8\r\n\r\n原生 C++20 / DXGI / Direct2D 截图工具\r\n\r\n";
           HRSRC resource = FindResourceW(instance_, MAKEINTRESOURCEW(101), RT_RCDATA);
           if (resource) {
             HGLOBAL loaded = LoadResource(instance_, resource);
@@ -386,7 +345,9 @@ void Application::RemoveTrayIcon() { if (trayIcon_.hWnd) Shell_NotifyIconW(NIM_D
 
 void Application::ShowTrayMenu(POINT point) {
   HMENU menu = CreatePopupMenu();
-  AppendMenuW(menu, MF_STRING, kCommandCapture, L"截图\tCtrl+\\");
+  std::wstring captureLabel = L"截图";
+  if (!config_.hotkeys.empty()) captureLabel += L"\t" + FormatHotkey(config_.hotkeys.front());
+  AppendMenuW(menu, MF_STRING, kCommandCapture, captureLabel.c_str());
   AppendMenuW(menu, MF_STRING, kCommandSettings, L"设置…");
   AppendMenuW(menu, MF_STRING | (config_.launchAtLogin ? MF_CHECKED : 0), kCommandAutoStart, L"登录时启动");
   AppendMenuW(menu, MF_STRING, kCommandAbout, L"关于…");
@@ -532,24 +493,19 @@ void Application::ProcessOverlayResult(std::unique_ptr<OverlayResult> result) {
 void Application::ShowSettings() {
   if (settingsWindow_) { ShowWindow(settingsWindow_, SW_RESTORE); SetForegroundWindow(settingsWindow_); return; }
   if (!settingsBackgroundBrush_) settingsBackgroundBrush_ = CreateSolidBrush(kBackground);
-  if (!settingsPanelBrush_) settingsPanelBrush_ = CreateSolidBrush(kCardEnd);
+  if (!settingsPanelBrush_) settingsPanelBrush_ = CreateSolidBrush(kCardStart);
   if (!settingsControlBrush_) settingsControlBrush_ = CreateSolidBrush(kControlFill);
   if (!settingsFont_) {
-    settingsFont_ = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                DEFAULT_PITCH, L"Microsoft YaHei UI");
-    settingsTitleFont_ = CreateFontW(-27, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                     DEFAULT_PITCH, L"Microsoft YaHei UI");
-    settingsSectionFont_ = CreateFontW(-17, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                       DEFAULT_PITCH, L"Microsoft YaHei UI");
-    settingsSmallFont_ = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                     DEFAULT_PITCH, L"Microsoft YaHei UI");
-    settingsHintFont_ = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                    DEFAULT_PITCH, L"Microsoft YaHei UI");
+    const auto* face = SettingsTypeface();
+    const auto makeFont = [face](int size, int weight) {
+      return CreateFontW(-size, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
+    };
+    settingsFont_ = makeFont(15, FW_NORMAL);
+    settingsTitleFont_ = makeFont(22, FW_SEMIBOLD);
+    settingsSectionFont_ = makeFont(16, FW_SEMIBOLD);
+    settingsSmallFont_ = makeFont(14, FW_NORMAL);
+    settingsHintFont_ = makeFont(13, FW_NORMAL);
   }
   WNDCLASSEXW windowClass{sizeof(windowClass)};
   windowClass.lpfnWndProc = SettingsProc; windowClass.hInstance = instance_;
@@ -599,17 +555,20 @@ void Application::ShowSettings() {
     SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : settingsFont_), TRUE);
   };
   const auto label = [&](const wchar_t* text, int x, int y, int w, int h, HFONT font = nullptr) {
-    HWND control = CreateWindowExW(WS_EX_TRANSPARENT, L"STATIC", text,
-                                   WS_CHILD | WS_VISIBLE | SS_LEFT, x, y, w, h,
+    HWND control = CreateWindowExW(0, L"STATIC", text,
+                                   WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, x, y, w, h,
                                    settingsWindow_, nullptr, instance_, nullptr);
     setFont(control, font); return control;
   };
-  const auto edit = [&](const wchar_t* text, int x, int y, int w, int h, int id) {
-    HWND control = CreateWindowExW(WS_EX_TRANSPARENT, L"EDIT", text,
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                   x, y, w, h, settingsWindow_,
-                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance_, nullptr);
-    setFont(control); SendMessageW(control, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELONG(10, 10));
+  const auto edit = [&](int id) {
+    const RECT r = SettingsInputFrameRect(id);
+    const bool path = id == IDC_OUTPUT;
+    HWND control = CreateWindowExW(0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | (path ? ES_LEFT : ES_CENTER),
+        r.left + 5, r.top + 6, r.right - r.left - 10, 21, settingsWindow_,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance_, nullptr);
+    setFont(control, settingsSmallFont_);
+    SendMessageW(control, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, path ? MAKELONG(4, 4) : 0);
     return control;
   };
   const auto button = [&](const wchar_t* text, int x, int y, int w, int h, int id) {
@@ -621,86 +580,59 @@ void Application::ShowSettings() {
     SetWindowSubclass(control, ButtonHoverProc, 2, reinterpret_cast<DWORD_PTR>(this));
     return control;
   };
-  const auto hotkeyButton = [&](int x, int y, int w, int h, int id) {
-    HWND control = button(L"", x, y, w, h, id);
+  const auto hotkeyButton = [&](int id) {
+    const RECT r = SettingsInputFrameRect(id);
+    HWND control = button(L"", r.left, r.top, r.right - r.left, r.bottom - r.top, id);
+    // Capture the physical symbol even with a Chinese input method active.
+    ImmAssociateContext(control, nullptr);
     SetWindowSubclass(control, HotkeyCaptureProc, 1, reinterpret_cast<DWORD_PTR>(this));
-    return control;
   };
-  const auto toggle = [&](int x, int y, int id) {
-    HWND control = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                 x, y, 52, 28, settingsWindow_,
-                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance_, nullptr);
+  const auto stepper = [&](int id, int minus, int plus, const wchar_t* unit) {
+    const RECT r = SettingsInputFrameRect(id);
+    button(L"−", r.left - 38, r.top, 32, 32, minus);
+    edit(id);
+    button(L"+", r.right + 6, r.top, 32, 32, plus);
+    label(unit, r.right + 48, r.top, 22, 32, settingsSmallFont_);
+  };
+  label(L"截图设置", 20, 10, 200, 40, settingsTitleFont_);
+  button(L"恢复默认", 636, 14, 94, 32, IDC_RESET_SETTINGS);
+  label(L"快捷键与连拍", 64, 70, 150, 26, settingsSectionFont_);
+  label(L"点击快捷键可重新录入", 230, 70, 260, 26, settingsHintFont_);
+  label(L"区域截图", 36, 106, 110, 34);
+  hotkeyButton(IDC_HOTKEY_PRIMARY);
+  label(L"连续截图", 392, 106, 110, 34);
+  hotkeyButton(IDC_HOTKEY_SECONDARY);
+  label(L"连拍张数", 36, 158, 74, 32);
+  label(L"2–30", 112, 158, 58, 32, settingsHintFont_);
+  stepper(IDC_BURST_COUNT, IDC_BURST_COUNT_MINUS, IDC_BURST_COUNT_PLUS, L"张");
+  label(L"拍摄间隔", 392, 158, 72, 32);
+  label(L"0.05–0.99", 464, 158, 76, 32, settingsHintFont_);
+  stepper(IDC_BURST_INTERVAL, IDC_BURST_INTERVAL_MINUS, IDC_BURST_INTERVAL_PLUS, L"秒");
+
+  label(L"输出", 64, 232, 180, 26, settingsSectionFont_);
+  label(L"保存位置", 36, 262, 112, 26);
+  edit(IDC_OUTPUT);
+  button(L"浏览…", 336, 292, 68, 32, IDC_BROWSE);
+  label(L"JPEG 质量", 36, 338, 94, 32);
+  label(L"回车操作", 36, 401, 94, 32);
+  button(L"复制到剪贴板", 136, 401, 131, 32, IDC_ACTION_COPY);
+  button(L"保存到文件", 273, 401, 131, 32, IDC_ACTION_SAVE);
+
+  label(L"截图与启动", 480, 232, 180, 26, settingsSectionFont_);
+  const auto toggle = [&](const wchar_t* name, int y, int id) {
+    label(name, 452, y, 206, 32);
+    HWND control = button(name, 670, y + 5, 42, 22, id);
     setFont(control, settingsSmallFont_);
-    SetWindowSubclass(control, ButtonHoverProc, 2, reinterpret_cast<DWORD_PTR>(this));
-    return control;
   };
-  // Header: editorial title, one-line guidance, and a quiet secondary reset.
-  label(L"偏好设置", 27, 17, 300, 38, settingsTitleFont_);
-  label(L"精细调整捕捉、输出与工作流", 30, 58, 360, 20, settingsHintFont_);
-  button(L"恢复默认", 675, 23, 126, 36, IDC_RESET_SETTINGS);
+  toggle(L"复制时同时保存文件", 265, IDC_TOGGLE_AUTOSAVE);
+  toggle(L"窗口阴影（SDR 存为 PNG）", 302, IDC_TOGGLE_SHADOW);
+  toggle(L"截图外框", 339, IDC_TOGGLE_FRAME);
+  toggle(L"登录时自动启动", 385, IDC_TOGGLE_AUTOSTART);
+  toggle(L"登录时静默启动", 422, IDC_TOGGLE_SILENT);
 
-  // Capture card — shortcuts get the largest visual weight and a generous,
-  // two-column layout, with compact steppers on a separate baseline.
-  label(L"快捷键", 43, 108, 90, 24, settingsSectionFont_);
-  label(L"快速调用截图与连拍", 132, 113, 220, 18, settingsHintFont_);
-  label(L"区域截图", 43, 145, 180, 18, settingsSmallFont_);
-  hotkeyButton(42, 165, 346, 46, IDC_HOTKEY_PRIMARY);
-  label(L"连续捕捉", 427, 145, 180, 18, settingsSmallFont_);
-  hotkeyButton(426, 165, 346, 46, IDC_HOTKEY_SECONDARY);
-  label(L"连拍张数", 43, 230, 84, 20, settingsSmallFont_);
-  button(L"−", 134, 224, 32, 32, IDC_BURST_COUNT_MINUS);
-  edit(L"", 171, 224, 54, 32, IDC_BURST_COUNT);
-  button(L"+", 230, 224, 32, 32, IDC_BURST_COUNT_PLUS);
-  label(L"2–30 张 · 默认 6", 275, 231, 128, 18, settingsHintFont_);
-  label(L"拍摄间隔", 427, 230, 84, 20, settingsSmallFont_);
-  button(L"−", 514, 224, 32, 32, IDC_BURST_INTERVAL_MINUS);
-  edit(L"", 551, 224, 54, 32, IDC_BURST_INTERVAL);
-  button(L"+", 610, 224, 32, 32, IDC_BURST_INTERVAL_PLUS);
-  label(L"0.05–0.99 秒 · 默认 0.08", 654, 231, 134, 18, settingsHintFont_);
-
-  // Output card — a compact two-column form with clear affordances for path,
-  // export quality and the default Enter action.
-  label(L"输出", 43, 308, 90, 25, settingsSectionFont_);
-  label(L"保存位置与图像质量", 43, 338, 250, 18, settingsHintFont_);
-  label(L"保存位置", 43, 378, 72, 20, settingsSmallFont_);
-  edit(L"", 112, 370, 198, 34, IDC_OUTPUT);
-  button(L"浏览", 319, 370, 67, 34, IDC_BROWSE);
-  label(L"JPEG 质量", 43, 432, 76, 20, settingsSmallFont_);
-  label(L"1", 127, 451, 16, 17, settingsHintFont_);
-  label(L"100", 307, 451, 32, 17, settingsHintFont_);
-  label(L"回车默认", 43, 485, 76, 20, settingsSmallFont_);
-  button(L"复制", 128, 476, 76, 34, IDC_ACTION_COPY);
-  button(L"保存", 212, 476, 76, 34, IDC_ACTION_SAVE);
-  label(L"截图后执行", 299, 484, 88, 18, settingsHintFont_);
-
-  // Editor card — each preference is a self-contained row with an explanatory
-  // note, a hairline divider and a tactile toggle aligned to the right edge.
-  label(L"编辑器", 443, 308, 100, 25, settingsSectionFont_);
-  label(L"让成品更贴近你的使用习惯", 443, 338, 310, 18, settingsHintFont_);
-  label(L"窗口截图阴影", 443, 372, 180, 20, settingsSmallFont_);
-  label(L"为窗口边缘添加轻柔层次", 443, 396, 240, 18, settingsHintFont_);
-  toggle(738, 378, IDC_TOGGLE_SHADOW);
-  label(L"截图外框", 443, 444, 180, 20, settingsSmallFont_);
-  label(L"为导出图像添加清晰边界", 443, 468, 240, 18, settingsHintFont_);
-  toggle(738, 450, IDC_TOGGLE_FRAME);
-
-  // Workflow card — a concise title block plus three aligned preferences.
-  label(L"自动化", 43, 558, 125, 24, settingsSectionFont_);
-  label(L"少一点重复，多一点专注", 43, 584, 145, 17, settingsHintFont_);
-  label(L"复制后自动保存", 213, 559, 142, 19, settingsSmallFont_);
-  label(L"同步落盘", 213, 583, 100, 17, settingsHintFont_);
-  toggle(326, 563, IDC_TOGGLE_AUTOSAVE);
-  label(L"登录时启动", 407, 559, 108, 19, settingsSmallFont_);
-  label(L"开机即用", 407, 583, 100, 17, settingsHintFont_);
-  toggle(515, 563, IDC_TOGGLE_AUTOSTART);
-  label(L"静默启动", 594, 559, 104, 19, settingsSmallFont_);
-  label(L"后台待命", 594, 583, 100, 17, settingsHintFont_);
-  toggle(711, 563, IDC_TOGGLE_SILENT);
-
-  // Footer floats beneath the cards, rather than being boxed into another row.
-  label(L"快捷键支持 Ctrl / Alt / Shift 组合", 27, 654, 380, 18, settingsHintFont_);
-  button(L"取消", 620, 646, 78, 36, IDC_CANCEL_SETTINGS);
-  button(L"保存设置", 708, 646, 94, 36, IDC_SAVE_SETTINGS);
+  label(L"单独绑定符号键后，输入该符号也会触发截图。", 20, 480, 422, 34, settingsHintFont_);
+  button(L"取消", 550, 480, 78, 34, IDC_CANCEL_SETTINGS);
+  button(L"保存设置", 636, 480, 94, 34, IDC_SAVE_SETTINGS);
   BOOL darkTitle = TRUE; DwmSetWindowAttribute(settingsWindow_, 20, &darkTitle, sizeof(darkTitle));
   // Windows 11: tint the caption, frame and caption text to match the dialog
   // chrome (attributes are ignored on older systems).
@@ -727,105 +659,47 @@ LRESULT Application::HandleSettingsMessage(HWND hwnd, UINT message, WPARAM wPara
   if (message == WM_PAINT) {
     PAINTSTRUCT paint{}; BeginPaint(hwnd, &paint);
     HDC dc = paint.hdc; RECT client{}; GetClientRect(hwnd, &client);
-    // Background: a quiet vertical wash instead of a flat fill so the window
-    // reads as one lit surface behind the cards.
-    TRIVERTEX backgroundVertices[2]{};
-    backgroundVertices[0].x = client.left; backgroundVertices[0].y = client.top;
-    backgroundVertices[0].Red = Channel16(kBackground, 0);
-    backgroundVertices[0].Green = Channel16(kBackground, 8);
-    backgroundVertices[0].Blue = Channel16(kBackground, 16);
-    backgroundVertices[0].Alpha = 0xff00;
-    backgroundVertices[1].x = client.right; backgroundVertices[1].y = client.bottom;
-    backgroundVertices[1].Red = Channel16(kBackgroundEnd, 0);
-    backgroundVertices[1].Green = Channel16(kBackgroundEnd, 8);
-    backgroundVertices[1].Blue = Channel16(kBackgroundEnd, 16);
-    backgroundVertices[1].Alpha = 0xff00;
-    GRADIENT_RECT backgroundMesh{0, 1};
-    if (!GradientFill(dc, backgroundVertices, 2, &backgroundMesh, 1, GRADIENT_FILL_RECT_V))
-      FillRect(dc, &client, settingsBackgroundBrush_);
-    SetBkMode(dc, TRANSPARENT);
-    const auto flatCard = [&](RECT rect) {
-      HRGN clip = CreateRoundRectRgn(rect.left, rect.top, rect.right + 1, rect.bottom + 1, 16, 16);
-      const int saved = SaveDC(dc);
-      SelectClipRgn(dc, clip);
-      HBRUSH cardBrush = CreateSolidBrush(kCardStart);
-      FillRect(dc, &rect, cardBrush);
-      RestoreDC(dc, saved);
-      DeleteObject(clip);
-      DeleteObject(cardBrush);
+    FillRect(dc, &client, settingsBackgroundBrush_);
+    for (const RECT& card : {kShortcutCard, kOutputCard, kBehaviorCard})
+      DrawPanelButton(dc, card, kCardStart, kCardBorder, 24);
 
-      HPEN pen = CreatePen(PS_SOLID, 1, kCardBorder);
-      HGDIOBJ oldPen = SelectObject(dc, pen);
-      HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-      RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, 16, 16);
-      SelectObject(dc, oldPen);
-      SelectObject(dc, oldBrush);
-      DeleteObject(pen);
+    // Draw the section glyphs in a common 20px slot beside the heading.
+    const int saved = SaveDC(dc);
+    SelectObject(dc, GetStockObject(NULL_BRUSH));
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCPenColor(dc, kAccentBorder);
+    const auto line = [&](int x, int y, int x2, int y2) {
+      MoveToEx(dc, x, y, nullptr); LineTo(dc, x2, y2);
     };
-    flatCard(kShortcutCard);
-    flatCard(kOutputCard);
-    flatCard(kEditorCard);
-    flatCard(kBehaviorCard);
-    // Accent bars mark the four section titles at a glance.
-    const auto sectionBar = [&](int x, int y) {
-      HBRUSH brush = CreateSolidBrush(kAccent);
-      HGDIOBJ oldBrush = SelectObject(dc, brush);
-      HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-      RoundRect(dc, x, y, x + 4, y + 14, 2, 2);
-      SelectObject(dc, oldPen); SelectObject(dc, oldBrush); DeleteObject(brush);
-    };
-    sectionBar(26, 111);
-    sectionBar(26, 315);
-    sectionBar(426, 315);
-    sectionBar(26, 565);
-    const auto drawInputFrame = [&](RECT rect, HWND control) {
-      const bool focused = control && GetFocus() == control;
-      HRGN clip = CreateRoundRectRgn(rect.left, rect.top, rect.right + 1, rect.bottom + 1, 8, 8);
-      const int saved = SaveDC(dc);
-      SelectClipRgn(dc, clip);
-      BlendFill(dc, rect, kControlFill, 224);
-      RestoreDC(dc, saved);
-      DeleteObject(clip);
-      HPEN pen = CreatePen(PS_SOLID, focused ? 2 : 1, focused ? kAccent : kControlBorder);
-      HGDIOBJ oldPen = SelectObject(dc, pen);
-      HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-      RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, 8, 8);
-      SelectObject(dc, oldPen); SelectObject(dc, oldBrush); DeleteObject(pen);
-    };
-    drawInputFrame(SettingsInputFrameRect(IDC_HOTKEY_PRIMARY), GetDlgItem(hwnd, IDC_HOTKEY_PRIMARY));
-    drawInputFrame(SettingsInputFrameRect(IDC_HOTKEY_SECONDARY), GetDlgItem(hwnd, IDC_HOTKEY_SECONDARY));
-    drawInputFrame(SettingsInputFrameRect(IDC_BURST_COUNT), GetDlgItem(hwnd, IDC_BURST_COUNT));
-    drawInputFrame(SettingsInputFrameRect(IDC_BURST_INTERVAL), GetDlgItem(hwnd, IDC_BURST_INTERVAL));
-    drawInputFrame(SettingsInputFrameRect(IDC_OUTPUT), GetDlgItem(hwnd, IDC_OUTPUT));
-    HPEN dividerPen = CreatePen(PS_SOLID, 1, RGB(75, 96, 132));
-    HGDIOBJ previousPen = SelectObject(dc, dividerPen);
-    MoveToEx(dc, 442, 427, nullptr); LineTo(dc, 778, 427);
-    MoveToEx(dc, 383, 558, nullptr); LineTo(dc, 383, 616);
-    MoveToEx(dc, 580, 558, nullptr); LineTo(dc, 580, 616);
-    SelectObject(dc, previousPen); DeleteObject(dividerPen);
+    RoundRect(dc, 36, 76, 56, 91, 5, 5);
+    for (int y : {80, 83}) for (int x : {40, 44, 48, 52}) line(x, y, x + 2, y);
+    line(41, 87, 51, 87);
+    line(46, 236, 46, 249); line(41, 244, 46, 249); line(46, 249, 52, 243);
+    line(37, 247, 37, 254); line(37, 253, 56, 253); line(55, 247, 55, 254);
+    for (int i = 0; i < 3; ++i) {
+      const int y = 239 + i * 6, x = i == 1 ? 465 : 458;
+      line(452, y, x - 2, y); line(x + 2, y, 472, y);
+      Ellipse(dc, x - 2, y - 2, x + 3, y + 3);
+    }
+    SetDCPenColor(dc, kCardBorder);
+    line(374, 106, 374, 190);
+    line(36, 384, 404, 384);
+    line(452, 378, 712, 378);
+    RestoreDC(dc, saved);
+    for (int id : {IDC_BURST_COUNT, IDC_BURST_INTERVAL, IDC_OUTPUT}) {
+      const bool focused = GetFocus() == GetDlgItem(hwnd, id);
+      DrawPanelButton(dc, SettingsInputFrameRect(id), kControlFill, focused ? kAccentBorder : kControlBorder, 12);
+    }
     const RECT track = QualitySliderRect(); const int lineY = (track.top + track.bottom) / 2;
-    // Groove, accent fill and knob share rounded profiles so the slider reads
-    // as one control; the knob gains an accent ring for precision.
-    HPEN trackPen = CreatePen(PS_SOLID, 1, RGB(52, 70, 102));
-    HBRUSH trackBrush = CreateSolidBrush(RGB(40, 55, 82));
-    HGDIOBJ oldPen = SelectObject(dc, trackPen); HGDIOBJ oldBrush = SelectObject(dc, trackBrush);
-    RoundRect(dc, track.left, lineY - 3, track.right, lineY + 3, 3, 3);
     const int thumbX = track.left + (track.right - track.left) * (config_.jpegQuality - 1) / 99;
-    HBRUSH fillBrush = CreateSolidBrush(kAccent);
-    SelectObject(dc, fillBrush);
-    RoundRect(dc, track.left, lineY - 3, thumbX, lineY + 3, 3, 3);
-    HPEN thumbPen = CreatePen(PS_SOLID, 2, kAccent);
-    HBRUSH thumbBrush = CreateSolidBrush(kTextBright);
-    SelectObject(dc, thumbPen); SelectObject(dc, thumbBrush);
-    Ellipse(dc, thumbX - 6, lineY - 6, thumbX + 6, lineY + 6);
-    SelectObject(dc, oldPen); SelectObject(dc, oldBrush);
-    DeleteObject(trackPen); DeleteObject(trackBrush); DeleteObject(fillBrush);
-    DeleteObject(thumbPen); DeleteObject(thumbBrush);
+    DrawPanelButton(dc, {track.left, lineY - 2, track.right, lineY + 2}, kControlBorder, kControlBorder, 4);
+    if (thumbX > track.left)
+      DrawPanelButton(dc, {track.left, lineY - 2, thumbX, lineY + 2}, kAccentBorder, kAccentBorder, 4);
+    DrawPanelButton(dc, {thumbX - 6, lineY - 6, thumbX + 6, lineY + 6}, kTextBright, kAccentBorder, 12);
     SetBkMode(dc, TRANSPARENT); SetTextColor(dc, kTextNormal); SelectObject(dc, settingsSmallFont_);
-    RECT qualityPill{344, 429, 386, 452};
-    DrawPanelButton(dc, qualityPill, kControlFill, kControlBorder, 10, 232);
+    RECT quality = kQualityValue;
+    DrawPanelButton(dc, quality, kControlFill, kControlBorder, 12);
     const std::wstring qualityText = std::to_wstring(config_.jpegQuality) + L"%";
-    RECT quality{qualityPill.left + 2, qualityPill.top, qualityPill.right - 2, qualityPill.bottom};
     DrawTextW(dc, qualityText.c_str(), -1, &quality, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     EndPaint(hwnd, &paint);
     // The cards were just painted over the child controls, so invalidate the
@@ -833,8 +707,12 @@ LRESULT Application::HandleSettingsMessage(HWND hwnd, UINT message, WPARAM wPara
     // paint cycle, before the compositor presents the frame, so the text never
     // visibly disappears.  Only the children are invalidated — invalidating
     // the parent here would endlessly re-enter WM_PAINT.
-    for (HWND child = GetWindow(hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
-      InvalidateRect(child, nullptr, FALSE);
+    for (HWND child = GetWindow(hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+      RECT bounds{}, overlap{};
+      GetWindowRect(child, &bounds);
+      MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&bounds), 2);
+      if (IntersectRect(&overlap, &paint.rcPaint, &bounds)) InvalidateRect(child, nullptr, FALSE);
+    }
     return 0;
   }
   if (message == WM_LBUTTONDOWN) {
@@ -854,7 +732,13 @@ LRESULT Application::HandleSettingsMessage(HWND hwnd, UINT message, WPARAM wPara
     // helper hints are deliberately dimmed.
     SetTextColor(dc, (font == settingsTitleFont_ || font == settingsSectionFont_) ? kTextBright
                  : font == settingsHintFont_ ? kTextDim : kTextLabel);
-    SetBkMode(dc, TRANSPARENT); return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
+    RECT bounds{};
+    GetWindowRect(control, &bounds);
+    MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&bounds), 2);
+    const bool onCard = bounds.top >= kShortcutCard.top && bounds.bottom <= kBehaviorCard.bottom;
+    SetBkMode(dc, OPAQUE);
+    SetBkColor(dc, onCard ? kCardStart : kBackground);
+    return reinterpret_cast<LRESULT>(onCard ? settingsPanelBrush_ : settingsBackgroundBrush_);
   }
   if (message == WM_CTLCOLOREDIT) {
     HDC dc = reinterpret_cast<HDC>(wParam);
@@ -870,7 +754,10 @@ LRESULT Application::HandleSettingsMessage(HWND hwnd, UINT message, WPARAM wPara
   if (message == WM_DRAWITEM) {
     const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam); if (!item || item->CtlType != ODT_BUTTON) return 0;
     const int id = GetDlgCtrlID(item->hwndItem); const bool pressed = (item->itemState & ODS_SELECTED) != 0;
-    const bool hovered = hoverButton_ == item->hwndItem;
+    const bool hovered = hoverButton_ == item->hwndItem ||
+                         ((item->itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS);
+    const bool outside = id == IDC_RESET_SETTINGS || id == IDC_CANCEL_SETTINGS || id == IDC_SAVE_SETTINGS;
+    FillRect(item->hDC, &item->rcItem, outside ? settingsBackgroundBrush_ : settingsPanelBrush_);
     if (IsHotkeyId(id)) {
       const auto& state = HotkeyStateFor(item->hwndItem);
       const RECT r = item->rcItem;
@@ -878,8 +765,9 @@ LRESULT Application::HandleSettingsMessage(HWND hwnd, UINT message, WPARAM wPara
                             : hovered ? kControlHover : kControlFill;
       const COLORREF border = state.listening ? kAccent
                               : hovered ? kControlHoverBorder : kControlBorder;
-      DrawPanelButton(item->hDC, r, fill, border, 8, 238);
+      DrawPanelButton(item->hDC, r, fill, border, 12);
       std::wstring display = GetWindowString(settingsWindow_, id);
+      if (display.empty()) display = L"未设置";
       if (state.listening && !state.submitted) {
         display = state.modifiers ? HotkeyModifierPreview(state.modifiers) : L"按下组合键…";
       }
@@ -888,38 +776,25 @@ LRESULT Application::HandleSettingsMessage(HWND hwnd, UINT message, WPARAM wPara
       SelectObject(item->hDC, settingsFont_);
       RECT textRect = r;
       DrawTextW(item->hDC, display.c_str(), -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-      if (state.listening) {
-        SetTextColor(item->hDC, kAccentBorder);
-        RECT hintRect{r.right - 62, r.top, r.right - 8, r.bottom};
-        DrawTextW(item->hDC, L"监听中", -1, &hintRect, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-      }
       return TRUE;
     }
     if (IsToggleId(id)) {
       const bool on = ToggleValue(config_, id); const RECT r = item->rcItem; const int height = r.bottom - r.top;
-      const COLORREF track = on ? (pressed ? kAccentPressed : kAccent)
-                                : (pressed ? RGB(46, 58, 80)
-                                           : hovered ? RGB(44, 56, 78) : RGB(40, 52, 72));
-      DrawPanelButton(item->hDC, r, track, on ? kAccentBorder : RGB(82, 101, 132), height, 244);
-      const int radius = std::max(3, height / 2 - 3); const int knobX = on ? r.right - radius - 3 : r.left + radius + 3;
-      HBRUSH knob = CreateSolidBrush(on ? RGB(250, 253, 255) : RGB(196, 208, 226));
-      HGDIOBJ oldBrush = SelectObject(item->hDC, knob);
-      Ellipse(item->hDC, knobX - radius, (r.top + r.bottom) / 2 - radius, knobX + radius, (r.top + r.bottom) / 2 + radius);
-      SelectObject(item->hDC, oldBrush); DeleteObject(knob);
-      SetBkMode(item->hDC, TRANSPARENT); SetTextColor(item->hDC, on ? RGB(255, 255, 255) : RGB(160, 176, 198));
-      SelectObject(item->hDC, settingsSmallFont_);
-      RECT stateRect = on ? RECT{r.left + 4, r.top, r.left + (r.right - r.left) / 2, r.bottom}
-                          : RECT{r.left + (r.right - r.left) / 2, r.top, r.right - 4, r.bottom};
-      DrawTextW(item->hDC, on ? L"开" : L"关", -1, &stateRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      const COLORREF track = on ? (pressed ? kAccentPressed : hovered ? kAccentHover : kAccent)
+                                : (hovered ? kControlHover : kControlBorder);
+      DrawPanelButton(item->hDC, r, track, hovered ? kAccentBorder : track, height);
+      const int radius = height / 2 - 3, x = on ? r.right - radius - 3 : r.left + radius + 3;
+      const COLORREF knob = on ? kTextBright : kTextLabel;
+      DrawPanelButton(item->hDC, {x - radius, 3, x + radius, height - 3}, knob, knob, radius * 2);
       return TRUE;
     }
     if (IsSegmentId(id)) {
       const bool active = (id == IDC_ACTION_COPY && config_.defaultAction == DefaultAction::Copy) ||
                           (id == IDC_ACTION_SAVE && config_.defaultAction == DefaultAction::Save);
-      const COLORREF fill = active ? (pressed ? kAccentPressed : kAccentHover)
+      const COLORREF fill = active ? (pressed ? kAccentPressed : RGB(37, 69, 107))
                                    : (pressed ? RGB(34, 48, 72) : hovered ? RGB(38, 54, 80) : kControlFill);
       const COLORREF borderColor = active ? kAccentBorder : hovered ? kControlHoverBorder : kControlBorder;
-      DrawPanelButton(item->hDC, item->rcItem, fill, borderColor, 8, active ? 244 : 232);
+      DrawPanelButton(item->hDC, item->rcItem, fill, borderColor, 12);
       wchar_t text[128]{};
       GetWindowTextW(item->hwndItem, text, _countof(text));
       SetBkMode(item->hDC, TRANSPARENT);
@@ -932,18 +807,16 @@ LRESULT Application::HandleSettingsMessage(HWND hwnd, UINT message, WPARAM wPara
     if (IsStepId(id)) {
       const COLORREF fill = pressed ? kAccentPressed : hovered ? kControlHover : kControlFill;
       DrawPanelButton(item->hDC, item->rcItem, fill,
-                      hovered ? kControlHoverBorder : kControlBorder, 8, 232);
+                      hovered ? kControlHoverBorder : kControlBorder, 12);
       SetBkMode(item->hDC, TRANSPARENT); SetTextColor(item->hDC, kTextNormal); SelectObject(item->hDC, settingsFont_);
       wchar_t text[8]{}; GetWindowTextW(item->hwndItem, text, _countof(text)); RECT textRect = item->rcItem;
       DrawTextW(item->hDC, text, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE); return TRUE;
     }
-    const bool primary = id == IDC_SAVE_SETTINGS; const bool accent = id == IDC_BROWSE || id == IDC_RESET_SETTINGS;
-    const COLORREF fill = primary ? (pressed ? kAccentPressed : kAccent)
-                                  : accent ? (pressed ? RGB(38, 56, 86) : hovered ? RGB(40, 58, 88) : RGB(32, 48, 72))
-                                           : (pressed ? RGB(34, 48, 72) : hovered ? kControlHover : kControlFill);
+    const bool primary = id == IDC_SAVE_SETTINGS;
+    const COLORREF fill = primary ? (pressed ? kAccentPressed : hovered ? kAccentHover : kAccent)
+                                  : (pressed ? kCardBorder : hovered ? kControlHover : kControlFill);
     DrawPanelButton(item->hDC, item->rcItem, fill,
-                    primary ? kAccentBorder : hovered ? kControlHoverBorder : kControlBorder,
-                    8, primary ? 244 : 232);
+                    primary ? kAccentHover : hovered ? kControlHoverBorder : kControlBorder, 12);
     wchar_t text[128]{}; GetWindowTextW(item->hwndItem, text, _countof(text)); SetBkMode(item->hDC, TRANSPARENT);
     SetTextColor(item->hDC, primary ? RGB(255, 255, 255) : kTextNormal); SelectObject(item->hDC, settingsFont_); RECT textRect = item->rcItem;
     DrawTextW(item->hDC, text, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE); return TRUE;
@@ -1010,8 +883,8 @@ LRESULT Application::HandleSettingsMessage(HWND hwnd, UINT message, WPARAM wPara
       return 0;
     }
   }
-  if (message == WM_CLOSE) { DestroyWindow(hwnd); return 0; }
-  if (message == WM_DESTROY) { settingsWindow_ = nullptr; return 0; }
+  if (message == WM_CLOSE) { config_ = configStore_.Load(); DestroyWindow(hwnd); return 0; }
+  if (message == WM_DESTROY) { hoverButton_ = nullptr; settingsWindow_ = nullptr; return 0; }
   return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
@@ -1100,7 +973,7 @@ LRESULT CALLBACK Application::HotkeyCaptureProc(HWND hwnd, UINT message, WPARAM 
       return 0;
     }
     const UINT modifiers = state.modifiers | CurrentHotkeyModifiers();
-    if (!(modifiers & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN))) return 0;
+    if (!(modifiers & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN)) && !IsSymbolKey(key)) return 0;
     const HotkeySetting hotkey{modifiers | MOD_NOREPEAT, key, true};
     SetWindowTextW(hwnd, FormatHotkey(hotkey).c_str());
     state.modifiers = hotkey.modifiers;
@@ -1237,7 +1110,7 @@ void Application::UpdateQualitySlider(HWND hwnd, int x) {
   const float t = std::clamp((x - track.left) / static_cast<float>(track.right - track.left), 0.0f, 1.0f);
   config_.jpegQuality = std::clamp(static_cast<int>(std::lround(1.0f + t * 99.0f)), 1, 100);
   RECT dirty = track;
-  dirty.right = 390;  // extend past the numeric readout drawn by WM_PAINT
+  dirty.right = kQualityValue.right;  // extend past the numeric readout drawn by WM_PAINT
   InflateRect(&dirty, 6, 6);
   InvalidateRect(hwnd, &dirty, FALSE);
 }

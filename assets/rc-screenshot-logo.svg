@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">RC-ScreenShot</title>
+  <defs>
+    <linearGradient id="tile" x1="15" y1="4" x2="105" y2="126" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#399bff"/>
+      <stop offset=".5" stop-color="#245bf0"/>
+      <stop offset="1" stop-color="#3630c8"/>
+    </linearGradient>
+    <linearGradient id="cursor" x1="55" y1="52" x2="102" y2="103" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#f0fff8"/>
+      <stop offset=".5" stop-color="#83ffe0"/>
+      <stop offset="1" stop-color="#2ae1dd"/>
+    </linearGradient>
+    <path id="body" d="M64 3C88 3 100 3 110 10Q125 20 125 44V84Q125 108 110 118C100 125 88 125 64 125S28 125 18 118Q3 108 3 84V44Q3 20 18 10C28 3 40 3 64 3Z"/>
+    <path id="focus" d="M48 29H39Q29 29 29 39V48M79 29H88Q98 29 98 39V48M29 79V88Q29 98 39 98H48"/>
+    <path id="pointer" d="M53 57Q50 49 58 52L102 69Q109 72 102 76L87 82L103 98Q106 101 103 104L99 108Q96 111 93 108L77 92L71 104Q67 112 64 104Z"/>
+  </defs>
+  <use href="#body" fill="url(#tile)"/>
+  <g fill="none" stroke-linecap="round" stroke-width="11">
+    <use href="#focus" stroke="#162798" opacity=".35" transform="translate(0 3)"/>
+    <use href="#focus" stroke="white"/>
+  </g>
+  <use href="#pointer" transform="translate(0 4)" fill="#111974" opacity=".35"/>
+  <use href="#pointer" fill="url(#cursor)"/>
+</svg>
