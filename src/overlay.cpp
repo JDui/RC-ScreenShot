@@ -472,6 +472,40 @@ D2D1_COLOR_F MosaicPreviewColor(MosaicStyle style, float opacity = .30f) {
                                      : D2D1::ColorF(.2f, .75f, 1.f, opacity);
 }
 
+void DrawMosaicPreview(ID2D1RenderTarget* target, ID2D1Factory* factory, const MosaicCommand& mosaic,
+                       float dx, float dy, float minimumWidth) {
+  ComPtr<ID2D1SolidColorBrush> brush;
+  if (FAILED(target->CreateSolidColorBrush(MosaicPreviewColor(mosaic.style), &brush))) return;
+  if (!mosaic.brush) {
+    const auto& r = mosaic.bounds;
+    target->FillRectangle(D2D1::RectF(dx + r.left, dy + r.top, dx + r.right, dy + r.bottom), brush.Get());
+    return;
+  }
+  const auto& points = mosaic.points;
+  if (points.empty()) return;
+  // Direct2D centers antialiasing on the outline. Shift it outward by half
+  // a pixel to match the opaque core and one-pixel rim in the raster mask.
+  const float width = std::max(minimumWidth, mosaic.brushSize + (mosaic.style == MosaicStyle::Cover ? 1.f : 0.f));
+  const D2D1_POINT_2F first{dx + points.front().x, dy + points.front().y};
+  if (points.size() == 1) {
+    target->FillEllipse({first, width * .5f, width * .5f}, brush.Get());
+    return;
+  }
+  // Stroke the entire path once so overlapping caps cannot darken the joins.
+  ComPtr<ID2D1PathGeometry> geometry;
+  ComPtr<ID2D1GeometrySink> sink;
+  if (FAILED(factory->CreatePathGeometry(&geometry)) || FAILED(geometry->Open(&sink))) return;
+  sink->BeginFigure(first, D2D1_FIGURE_BEGIN_HOLLOW);
+  for (size_t i = 1; i < points.size(); ++i) sink->AddLine({dx + points[i].x, dy + points[i].y});
+  sink->EndFigure(D2D1_FIGURE_END_OPEN);
+  if (FAILED(sink->Close())) return;
+  ComPtr<ID2D1StrokeStyle> rounded;
+  factory->CreateStrokeStyle(D2D1::StrokeStyleProperties(
+      D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND),
+      nullptr, 0, &rounded);
+  target->DrawGeometry(geometry.Get(), brush.Get(), width, rounded.Get());
+}
+
 uint64_t MosaicSignature(std::span<const EditCommand> commands, const RECT& selection) {
   uint64_t hash = 1469598103934665603ull;
   const auto mix = [&](uint64_t value) {
@@ -3255,36 +3289,6 @@ void CaptureOverlay::DrawDocument() {
   const size_t committedCount = commands.size() + (editingCommand && editIndex == commands.size());
   renderTarget_->PushAxisAlignedClip(ToD2D(selection_), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
   const bool mosaicLayerDrawn = DrawMosaicLayer(commands);
-  ComPtr<ID2D1StrokeStyle> roundStroke;
-  if (d2dFactory_) {
-    d2dFactory_->CreateStrokeStyle(
-        D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-                                    D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND,
-                                    10.0f, D2D1_DASH_STYLE_SOLID, 0.0f), nullptr, 0, &roundStroke);
-  }
-  const auto drawRoundPath = [&](const std::vector<PointF>& points, const D2D1_COLOR_F& color,
-                                 float width) {
-    if (points.empty()) return;
-    ComPtr<ID2D1SolidColorBrush> brush;
-    renderTarget_->CreateSolidColorBrush(color, &brush);
-    if (points.size() == 1) {
-      renderTarget_->FillEllipse({{selection_.left + points.front().x, selection_.top + points.front().y},
-                                  width * 0.5f, width * 0.5f}, brush.Get());
-      return;
-    }
-    ComPtr<ID2D1PathGeometry> geometry;
-    if (!d2dFactory_ || FAILED(d2dFactory_->CreatePathGeometry(&geometry))) return;
-    ComPtr<ID2D1GeometrySink> sink;
-    if (FAILED(geometry->Open(&sink))) return;
-    sink->BeginFigure({selection_.left + points.front().x, selection_.top + points.front().y},
-                      D2D1_FIGURE_BEGIN_HOLLOW);
-    for (size_t i = 1; i < points.size(); ++i) {
-      sink->AddLine({selection_.left + points[i].x, selection_.top + points[i].y});
-    }
-    sink->EndFigure(D2D1_FIGURE_END_OPEN);
-    if (FAILED(sink->Close())) return;
-    renderTarget_->DrawGeometry(geometry.Get(), brush.Get(), width, roundStroke.Get());
-  };
   const size_t count = committedCount + previewCommand_.has_value();
   for (size_t commandIndex = 0; commandIndex < count; ++commandIndex) {
     const bool editing = editingCommand && commandIndex == editIndex;
@@ -3299,16 +3303,9 @@ void CaptureOverlay::DrawDocument() {
     } else if (const auto* mosaic = std::get_if<MosaicCommand>(&command)) {
       // Show a solid mask immediately when covering sensitive pixels.
       const bool inFlight = commandIndex >= committedCount;
-      if (inFlight || !mosaicLayerDrawn) {
-        if (!mosaic->brush) {
-          ComPtr<ID2D1SolidColorBrush> brush;
-          renderTarget_->CreateSolidColorBrush(MosaicPreviewColor(mosaic->style), &brush);
-          renderTarget_->FillRectangle(D2D1::RectF(selection_.left + mosaic->bounds.left, selection_.top + mosaic->bounds.top,
-                                                    selection_.left + mosaic->bounds.right, selection_.top + mosaic->bounds.bottom), brush.Get());
-        } else {
-          drawRoundPath(mosaic->points, MosaicPreviewColor(mosaic->style), mosaic->brushSize);
-        }
-      }
+      if (inFlight || !mosaicLayerDrawn)
+        DrawMosaicPreview(renderTarget_.Get(), d2dFactory_.Get(), *mosaic,
+                          static_cast<float>(selection_.left), static_cast<float>(selection_.top), 0);
     }
   }
   renderTarget_->PopAxisAlignedClip();
@@ -6431,13 +6428,6 @@ void CaptureOverlay::DrawLongCommandsTransformed(D2D1_POINT_2F origin, float sca
     editingTextIndex = commands.size() - 1;
   }
   if (previewCommand_) commands.push_back(*previewCommand_);
-  ComPtr<ID2D1StrokeStyle> rounded;
-  if (d2dFactory_) {
-    d2dFactory_->CreateStrokeStyle(
-        D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-                                    D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND,
-                                    10.0f, D2D1_DASH_STYLE_SOLID, 0.0f), nullptr, 0, &rounded);
-  }
   renderTarget_->SetTransform(transform);
   // On the minimap the image shrinks by an order of magnitude, which would
   // scale stroke widths down to invisible sub-pixel hairlines (only baked
@@ -6457,26 +6447,7 @@ void CaptureOverlay::DrawLongCommandsTransformed(D2D1_POINT_2F origin, float sca
       if (editing) DrawTextCaret(*text);
     } else if (const auto* mosaic = std::get_if<MosaicCommand>(&command)) {
       // In-flight mosaic only: committed mosaics are baked into the pixels.
-      const float mosaicWidth = visibleWidth(mosaic->brushSize);
-      ComPtr<ID2D1SolidColorBrush> brush;
-      renderTarget_->CreateSolidColorBrush(MosaicPreviewColor(mosaic->style), &brush);
-      if (mosaic->brush) {
-        if (mosaic->points.size() == 1) {
-          renderTarget_->FillEllipse(
-              {{mosaic->points.front().x, mosaic->points.front().y},
-               mosaicWidth * 0.5f, mosaicWidth * 0.5f}, brush.Get());
-        }
-        for (size_t i = 1; i < mosaic->points.size(); ++i) {
-          renderTarget_->DrawLine({mosaic->points[i - 1].x, mosaic->points[i - 1].y},
-                                  {mosaic->points[i].x, mosaic->points[i].y},
-                                  brush.Get(), mosaicWidth, rounded.Get());
-        }
-      } else {
-        const RectF rect = NormalizeRect(PointF{mosaic->bounds.left, mosaic->bounds.top},
-                                         PointF{mosaic->bounds.right, mosaic->bounds.bottom});
-        renderTarget_->FillRectangle(
-            D2D1::RectF(rect.left, rect.top, rect.right, rect.bottom), brush.Get());
-      }
+      DrawMosaicPreview(renderTarget_.Get(), d2dFactory_.Get(), *mosaic, 0, 0, visibleWidth(0));
     }
   }
   renderTarget_->SetTransform(D2D1::Matrix3x2F::Identity());

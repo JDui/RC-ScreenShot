@@ -675,7 +675,55 @@ void TestMosaicCoverAndNoise() {
   rc::ApplyMosaics(different, width, height, stride, noisyCommands);
   CHECK(first == second);
   CHECK(first != different);
+  // Perturbation happens before tiling: every covered pixel in one tile still
+  // receives the same pixelated color, while a different seed changes it.
+  CHECK(std::equal(at(first, 10, 10), at(first, 10, 10) + 4, at(first, 11, 11)));
+  CHECK(!std::equal(at(first, 10, 10), at(first, 10, 10) + 4, at(different, 10, 10)));
   CHECK(std::equal(at(different, 2, 2), at(different, 2, 2) + 4, at(original, 2, 2)));
+
+  // Noise before blur remains spatially smooth on a flat source, and stays
+  // isolated to the selected rectangle for every seed.
+  auto flat = original;
+  for (size_t i = 0; i < flat.size(); i += 4) {
+    flat[i] = flat[i + 1] = flat[i + 2] = 120; flat[i + 3] = 255;
+  }
+  rc::MosaicCommand blurred = cover;
+  blurred.style = rc::MosaicStyle::Blur; blurred.feather = 0.0f;
+  blurred.blurRadius = 4.0f; blurred.noiseSeed = 2468;
+  std::vector<rc::EditCommand> blurredCommands{blurred};
+  auto smoothA = flat, smoothB = flat;
+  rc::ApplyMosaics(smoothA, width, height, stride, blurredCommands);
+  blurred.noiseSeed = 1357; blurredCommands[0] = blurred;
+  rc::ApplyMosaics(smoothB, width, height, stride, blurredCommands);
+  CHECK(smoothA != flat && smoothA != smoothB);
+  int smoothDelta = 0;
+  int smoothPairs = 0;
+  for (int y = 16; y < 24; ++y) for (int x = 16; x < 23; ++x) {
+    smoothDelta += std::abs(static_cast<int>(at(smoothA, x, y)[0]) -
+                            static_cast<int>(at(smoothA, x + 1, y)[0]));
+    ++smoothPairs;
+  }
+  CHECK(smoothPairs > 0 && smoothDelta / smoothPairs <= 2);
+  CHECK(std::equal(at(smoothA, 2, 2), at(smoothA, 2, 2) + 4, at(flat, 2, 2)));
+
+  // A diagonal brush has rounded caps and an approximately one-pixel
+  // antialiased fringe while its interior remains opaque black.
+  rc::MosaicCommand diagonal = cover;
+  diagonal.brush = true; diagonal.bounds = {}; diagonal.points = {{12, 10}, {24, 22}};
+  diagonal.brushSize = 8.0f; diagonal.feather = 0.0f; diagonal.noiseSeed = 0;
+  std::vector<rc::EditCommand> diagonalCommands{diagonal};
+  auto diagonalImage = original;
+  rc::ApplyMosaics(diagonalImage, width, height, stride, diagonalCommands);
+  CHECK(at(diagonalImage, 16, 14)[0] == 0 && at(diagonalImage, 16, 14)[1] == 0 &&
+        at(diagonalImage, 16, 14)[2] == 0 && at(diagonalImage, 16, 14)[3] == 255);
+  for (int channel = 0; channel < 3; ++channel) {
+    CHECK(at(diagonalImage, 7, 10)[channel] > 0);
+    CHECK(at(diagonalImage, 7, 10)[channel] < at(original, 7, 10)[channel]);
+    CHECK(at(diagonalImage, 14, 18)[channel] > 0);
+    CHECK(at(diagonalImage, 14, 18)[channel] < at(original, 14, 18)[channel]);
+  }
+  CHECK(std::equal(at(diagonalImage, 2, 2), at(diagonalImage, 2, 2) + 4,
+                   at(original, 2, 2)));
 }
 
 void TestUnitDetection() {
