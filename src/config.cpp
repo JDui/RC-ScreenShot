@@ -367,8 +367,9 @@ AppConfig ConfigStore::Load(std::wstring* warning) const {
     LoadStroke(editor->Find("frame"), config.frame);
     config.frameEnabled = ReadBool(editor, "frameEnabled", config.frameEnabled);
     if (const Json* mosaic = editor->Find("mosaic")) {
-      config.mosaicStyle = ReadWide(mosaic, "style", L"pixel") == L"blur"
-                               ? MosaicStyle::Blur : MosaicStyle::Pixel;
+      const auto style = ReadWide(mosaic, "style", L"pixel");
+      config.mosaicStyle = style == L"cover" ? MosaicStyle::Cover :
+                           style == L"blur" ? MosaicStyle::Blur : MosaicStyle::Pixel;
       config.mosaicBrushSize = ReadFloat(mosaic, "brushSize", config.mosaicBrushSize, 4.0f, 256.0f);
       config.mosaicPixelSize = ReadInt(mosaic, "pixelSize", config.mosaicPixelSize, 2, 128);
       config.mosaicBlurRadius = ReadFloat(mosaic, "blurRadius", config.mosaicBlurRadius, 1.0f, 64.0f);
@@ -436,7 +437,8 @@ bool ConfigStore::Save(const AppConfig& config, std::wstring* error) const {
   stream << ",\n    \"frame\": "; WriteStroke(stream, config.frame, 4);
   stream << ",\n    \"frameEnabled\": " << (config.frameEnabled ? "true" : "false");
   stream << ",\n    \"mosaic\": {\"style\": \""
-         << (config.mosaicStyle == MosaicStyle::Blur ? "blur" : "pixel")
+         << (config.mosaicStyle == MosaicStyle::Cover ? "cover" :
+             config.mosaicStyle == MosaicStyle::Blur ? "blur" : "pixel")
          << "\", \"brushSize\": " << config.mosaicBrushSize
          << ", \"pixelSize\": " << config.mosaicPixelSize
          << ", \"blurRadius\": " << config.mosaicBlurRadius

@@ -52,7 +52,7 @@ struct TextSetting {
 };
 
 enum class DefaultAction { Copy, Save };
-enum class MosaicStyle { Pixel, Blur };
+enum class MosaicStyle { Pixel, Blur, Cover };
 
 struct AppConfig {
   int schemaVersion = 4;

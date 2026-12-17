@@ -266,7 +266,7 @@ class CaptureOverlay {
   std::optional<Tool> HitTestTool(POINT point) const;
   enum class PropertyAction {
     Size, Color, Opacity, FillColor, FillOpacity, FillToggle,
-    MosaicPixel, MosaicBlur, MosaicStrength, MosaicFeather, FrameToggle, TextHorizontal, TextVertical, TextOutline,
+    MosaicPixel, MosaicBlur, MosaicCover, MosaicStrength, MosaicFeather, FrameToggle, TextHorizontal, TextVertical, TextOutline,
     CornerRadius, Stabilization, Curvature, LineDensity, OutlineWidth,
     ArrowFilled, ArrowOpen, ArrowDashed, ArrowCurve, ArrowDashedCurve
   };

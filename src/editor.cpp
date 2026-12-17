@@ -1,6 +1,7 @@
 #include "editor.hpp"
 
 #include <cstring>
+#include <random>
 
 namespace rc {
 
@@ -199,7 +200,13 @@ float PenMaximumWidth(const PenCommand& command) {
   return width;
 }
 
+uint32_t NewMosaicSeed() {
+  static thread_local std::mt19937 generator(std::random_device{}());
+  return std::max(1u, static_cast<uint32_t>(generator()));
+}
+
 float RectMosaicFeather(MosaicStyle style, int pixelSize, float blurRadius) {
+  if (style == MosaicStyle::Cover) return 0;
   // One pixel tile / roughly one blur diameter reads as a natural soft edge;
   // cap it so a high strength slider cannot wash out the whole rectangle.
   const float feather = style == MosaicStyle::Blur
@@ -212,6 +219,7 @@ namespace {
 
 RectF MosaicAffectBounds(const MosaicCommand& command, int width, int height) {
   if (!command.brush) {
+    if (command.style == MosaicStyle::Cover) return command.bounds;
     // The feather band reaches half a feather outside every edge, so pixels
     // just outside the rectangle are touched by the soft blend as well.
     const float half = std::clamp(command.feather, 0.0f, 256.0f) * 0.5f;
@@ -273,7 +281,7 @@ MosaicMask BuildMosaicMask(const MosaicCommand& command, int width, int height) 
 
   if (!command.brush) {
     const float feather = std::clamp(command.feather, 0.0f, 256.0f);
-    if (feather <= 0.0f) {
+    if (command.style == MosaicStyle::Cover || feather <= 0.0f) {
       std::fill(mask.pixels.begin(), mask.pixels.end(), static_cast<uint8_t>(255));
       return mask;
     }
@@ -316,9 +324,7 @@ MosaicMask BuildMosaicMask(const MosaicCommand& command, int width, int height) 
 }
 
 void Pixelate(std::vector<uint8_t>& image, int width, int height, int stride,
-              const MosaicCommand& command) {
-  const MosaicMask mask = BuildMosaicMask(command, width, height);
-  if (mask.empty()) return;
+              const MosaicCommand& command, const MosaicMask& mask) {
   const int block = std::max(command.pixelSize, 2);
   const int left = std::clamp((mask.left / block) * block, 0, width);
   const int top = std::clamp((mask.top / block) * block, 0, height);
@@ -362,10 +368,8 @@ void Pixelate(std::vector<uint8_t>& image, int width, int height, int stride,
 }
 
 void MipmapBlur(std::vector<uint8_t>& image, int width, int height, int stride,
-                const MosaicCommand& command) {
+                const MosaicCommand& command, const MosaicMask& mask) {
   const int radius = std::clamp(static_cast<int>(std::lround(command.blurRadius)), 1, 64);
-  const MosaicMask mask = BuildMosaicMask(command, width, height);
-  if (mask.empty()) return;
 
   const int sourceLeft = std::max(0, mask.left - radius);
   const int sourceTop = std::max(0, mask.top - radius);
@@ -504,16 +508,52 @@ void MipmapBlur(std::vector<uint8_t>& image, int width, int height, int stride,
   }
 }
 
+// A block-scale offset survives local averaging. Fine grain breaks up smooth
+// gradients. Both are monochrome and anchored to the gesture, not the crop.
+int Grain(uint32_t seed, uint32_t x, uint32_t y) {
+  uint32_t h = seed ^ (x * 0x9e3779b9u) ^ (y * 0x85ebca6bu);
+  h = (h ^ (h >> 16)) * 0x7feb352du;
+  h = (h ^ (h >> 15)) * 0x846ca68bu;
+  h ^= h >> 16;
+  return static_cast<int>((h >> 24) * 17 / 256) - 8;
+}
+
 }  // namespace
 
 void ApplyMosaics(std::vector<uint8_t>& bgra, int width, int height, int stride,
-                  std::span<const EditCommand> commands) {
-  if (width <= 0 || height <= 0 || stride < width * 4 || bgra.size() < static_cast<size_t>(stride * height)) return;
+                  std::span<const EditCommand> commands, std::span<uint8_t> touched) {
+  if (width <= 0 || height <= 0 || stride < width * 4 ||
+      bgra.size() < static_cast<size_t>(stride) * height) return;
+  const bool track = touched.size() >= static_cast<size_t>(width) * height;
   for (const auto& command : commands) {
     const auto* mosaic = std::get_if<MosaicCommand>(&command);
     if (!mosaic) continue;
-    if (mosaic->style == MosaicStyle::Pixel) Pixelate(bgra, width, height, stride, *mosaic);
-    else MipmapBlur(bgra, width, height, stride, *mosaic);
+    const MosaicMask mask = BuildMosaicMask(*mosaic, width, height);
+    if (mask.empty()) continue;
+    if (mosaic->style == MosaicStyle::Pixel) Pixelate(bgra, width, height, stride, *mosaic, mask);
+    if (mosaic->style == MosaicStyle::Blur) MipmapBlur(bgra, width, height, stride, *mosaic, mask);
+    const PointF origin = mosaic->brush ? mosaic->points.front()
+                                       : PointF{mosaic->bounds.left, mosaic->bounds.top};
+    const int ox = static_cast<int>(std::floor(origin.x)), oy = static_cast<int>(std::floor(origin.y));
+    const uint32_t seed = mosaic->noiseSeed;
+    for (int y = mask.top; y < mask.bottom; ++y) {
+      auto* pixel = bgra.data() + static_cast<size_t>(y) * stride + mask.left * 4;
+      for (int x = mask.left; x < mask.right; ++x, pixel += 4) {
+        const int coverage = mask.Coverage(x, y);
+        if (!coverage) continue;
+        if (track) touched[static_cast<size_t>(y) * width + x] = 1;
+        if (mosaic->style == MosaicStyle::Cover) {
+          pixel[0] = pixel[1] = pixel[2] = 0;
+          pixel[3] = 255;
+        } else if (seed) {
+          const uint32_t u = x - ox, v = y - oy;
+          const int grain = Grain(seed, u, v) + Grain(~seed, u >> 3, v >> 3);
+          const int delta = grain * coverage * pixel[3] / (255 * 255);
+          for (int c = 0; c < 3; ++c)
+            pixel[c] = static_cast<uint8_t>(std::clamp(pixel[c] + delta, 0, static_cast<int>(pixel[3])));
+        }
+      }
+    }
   }
 }
 

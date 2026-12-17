@@ -192,7 +192,13 @@ bool ImageExporter::Render(const DesktopSnapshot& snapshot, const RECT& selectio
     }
   }
   const std::vector<uint8_t> originalSdr = image.hasHdr ? cropped : std::vector<uint8_t>{};
-  ApplyMosaics(cropped, sourceWidth, sourceHeight, sourceWidth * 4, document.Commands());
+  // Equality in the SDR preview does not imply equality in HDR. Even pixels
+  // that were already SDR black must lose their original HDR samples.
+  std::vector<uint8_t> touched;
+  if (image.hasHdr && std::any_of(document.Commands().begin(), document.Commands().end(),
+      [](const EditCommand& cmd) { return std::holds_alternative<MosaicCommand>(cmd); }))
+    touched.resize(static_cast<size_t>(sourceWidth) * sourceHeight);
+  ApplyMosaics(cropped, sourceWidth, sourceHeight, sourceWidth * 4, document.Commands(), touched);
 
   ComPtr<IWICImagingFactory> factory;
   HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
@@ -265,7 +271,8 @@ bool ImageExporter::Render(const DesktopSnapshot& snapshot, const RECT& selectio
         bool preserve = localX >= 0 && localY >= 0 && localX < sourceWidth && localY < sourceHeight;
         if (preserve) {
           const uint8_t* original = originalSdr.data() + static_cast<size_t>((localY * sourceWidth + localX) * 4);
-          preserve = memcmp(original, finalPixel, 4) == 0;
+          preserve = (touched.empty() || !touched[static_cast<size_t>(localY) * sourceWidth + localX]) &&
+                     memcmp(original, finalPixel, 4) == 0;
         }
         if (preserve) {
           const uint16_t* source = originalHdr.data() + static_cast<size_t>((localY * sourceWidth + localX) * 4);

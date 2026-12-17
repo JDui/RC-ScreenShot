@@ -178,6 +178,7 @@ enum ContextCommand : UINT {
   kContextFillOpacityBase = 5400,
   kContextMosaicPixel = 5500,
   kContextMosaicBlur,
+  kContextMosaicCover,
   kContextTextHorizontal,
   kContextTextVertical,
   kContextTextOutline,
@@ -466,6 +467,11 @@ bool ChooseColorFor(HWND owner, ColorSetting& color) {
   return true;
 }
 
+D2D1_COLOR_F MosaicPreviewColor(MosaicStyle style, float opacity = .30f) {
+  return style == MosaicStyle::Cover ? D2D1::ColorF(D2D1::ColorF::Black)
+                                     : D2D1::ColorF(.2f, .75f, 1.f, opacity);
+}
+
 uint64_t MosaicSignature(std::span<const EditCommand> commands, const RECT& selection) {
   uint64_t hash = 1469598103934665603ull;
   const auto mix = [&](uint64_t value) {
@@ -486,6 +492,7 @@ uint64_t MosaicSignature(std::span<const EditCommand> commands, const RECT& sele
     mix(0x4D4F53414943ull + static_cast<uint64_t>(index++));
     mix(mosaic->brush ? 1ull : 0ull);
     mix(static_cast<uint64_t>(mosaic->style));
+    mix(mosaic->noiseSeed);
     mixFloat(mosaic->brushSize);
     mix(static_cast<uint64_t>(mosaic->pixelSize));
     mixFloat(mosaic->blurRadius);
@@ -711,6 +718,13 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
     case WM_MOUSEMOVE: {
       POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       currentPoint_ = point;
+      const bool pendingStroke = drawing_ && !dragStarted_;
+      const auto repaintGesture = [&] {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        // WM_PAINT normally waits for queued mouse input to drain. Present
+        // the first real stroke now and coalesce all subsequent moves.
+        if (pendingStroke && previewCommand_) UpdateWindow(hwnd_);
+      };
       if (scrollCapturing_) {
         // Live capture: only the capturing bar is interactive; the selection
         // itself is a hole in the window, so the page underneath receives the
@@ -737,7 +751,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
           LongPreviewGestureMove(point);
         }
         UpdateTooltip(point);
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        repaintGesture();
         return 0;
       }
       if (snapshots_.size() > 1 && GetCapture() != hwnd_) {
@@ -784,7 +798,8 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
       else if (drawing_) ContinueEditGesture(point);
       else UpdateHover(point);
       if (editing_ && !scrollCapturing_) UpdateTooltip(point);
-      InvalidateRect(hwnd_, nullptr, FALSE); return 0;
+      repaintGesture();
+      return 0;
     }
     case WM_LBUTTONDOWN: {
         SetFocus(hwnd_);
@@ -871,6 +886,8 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
           if (TryPositionTextCaret(point)) return 0;
           CommitTextInput();
         }
+        // Do not probe every palette cell and slider when starting on the canvas.
+        if (!toolbarClick_) { BeginEditGesture(point); return 0; }
         if (BeginSlider(point)) return 0;
         if (HitTestToolbarMoreColor(point)) {
           ChooseActiveColor();
@@ -902,16 +919,12 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
           return 0;
         }
         const RECT toolbar = ToolbarRect();
-        if (Contains(toolbar, point)) {
-          toolbarDragging_ = true;
-          toolbarPositionSet_ = true;
-          toolbarDragStart_ = point;
-          toolbarPositionStart_ = {toolbar.left, toolbar.top};
-          toolbarPosition_ = toolbarPositionStart_;
-          SetCapture(hwnd_);
-          return 0;
-        }
-        BeginEditGesture(point);
+        toolbarDragging_ = true;
+        toolbarPositionSet_ = true;
+        toolbarDragStart_ = point;
+        toolbarPositionStart_ = {toolbar.left, toolbar.top};
+        toolbarPosition_ = toolbarPositionStart_;
+        SetCapture(hwnd_);
       } else BeginSelection(point);
       return 0;
     }
@@ -1521,32 +1534,31 @@ void CaptureOverlay::Paint() {
 }
 
 void CaptureOverlay::DrawModeHint() {
-  const wchar_t* modeName = mode_ == SelectionMode::Normal ? L"普通模式" : mode_ == SelectionMode::Window ? L"窗口模式" : L"单元模式";
-  std::wstring status = std::wstring(L"空格切换  ·  ") + modeName;
-  const bool waitingForUnits = mode_ == SelectionMode::Unit && !unitReady_;
-  if (waitingForUnits) status += L"（正在分析区域…）";
-  if (mode_ == SelectionMode::Unit && !hoverUnitRects_.empty())
-    status += L"  ·  层级 " + std::to_wstring(hoverUnitIndex_ + 1) + L"/" +
-              std::to_wstring(hoverUnitRects_.size()) + L"  滚轮切换 · 点边框选层";
   const RECT monitor = ActiveMonitorLocalRect();
-  constexpr LONG margin = 12, height = 34;
-  const LONG maxWidth = monitor.right - monitor.left - 2 * margin;
-  if (maxWidth < 160 || monitor.bottom - monitor.top < height + 2 * margin) return;
-  // Keep the full unit-mode instructions when space permits. Avoid wrapping
-  // long labels into the content on narrow or portrait displays.
-  const auto hintWidth = [](std::wstring_view label) {
-    LONG width = 26;
-    for (wchar_t c : label) width += c < 128 ? 9 : 15;
-    return width;
-  };
-  if (hintWidth(status) > maxWidth) status = std::wstring(L"空格切换  ·  ") + modeName;
-  const LONG width = std::min(maxWidth, hintWidth(status));
+  constexpr LONG margin = 12;
+  const LONG available = monitor.right - monitor.left - 2 * margin;
+  const LONG room = monitor.bottom - monitor.top - 2 * margin;
+  if (available < 156 || room < 58) return;
+  // Keep three identical cells and equal outer insets, even on narrow screens.
+  const LONG cell = std::min(76L, (available - 24) / 3);
+  const LONG width = cell * 3 + 24;
+  std::wstring detail;
+  if (mode_ == SelectionMode::Unit && room >= 80) {
+    if (!unitReady_) detail = L"正在分析区域…";
+    else if (!hoverUnitRects_.empty()) {
+      detail = L"层级 " + std::to_wstring(hoverUnitIndex_ + 1) + L"/" +
+               std::to_wstring(hoverUnitRects_.size());
+      if (width >= 236) detail += L"  ·  滚轮切换或点选边框";
+      else detail += L"  ·  滚轮切换";
+    }
+  }
+  const LONG height = detail.empty() ? 58 : 80;
   const LONG left = monitor.left + margin, right = monitor.right - margin - width;
   const LONG top = monitor.top + margin, bottom = monitor.bottom - margin - height;
   const RECT icon = snapshots_.size() > 1 ? SnapshotIconRect() : RECT{};
   const RECT panel = snapshots_.size() > 1 && (snapshotsExpanded_ || snapshotsAnimationProgress_ > .01f)
                          ? SnapshotPanelRect() : RECT{};
-  RECT statusRect{};
+  RECT statusRect{}, fallback{};
   for (const POINT corner : {POINT{left, top}, POINT{right, top}, POINT{left, bottom}, POINT{right, bottom}}) {
     const RECT candidate{corner.x, corner.y, corner.x + width, corner.y + height};
     RECT safe = candidate, overlap{};
@@ -1554,27 +1566,44 @@ void CaptureOverlay::DrawModeHint() {
     if (Contains(safe, currentPoint_)) continue;
     safe = candidate;
     InflateRect(&safe, 8, 8);
-    if (IntersectRect(&overlap, &safe, &icon) || IntersectRect(&overlap, &safe, &panel) ||
-        IntersectRect(&overlap, &safe, &hoverTargetRect_) || IntersectRect(&overlap, &safe, &hoverRect_)) continue;
+    if (IntersectRect(&overlap, &safe, &icon) || IntersectRect(&overlap, &safe, &panel)) continue;
+    // A maximized window may occupy all four corners. In that case prefer
+    // the corner away from the cursor and keep the mode feedback visible.
+    if (!HasArea(fallback)) fallback = candidate;
+    if (IntersectRect(&overlap, &safe, &hoverTargetRect_) || IntersectRect(&overlap, &safe, &hoverRect_)) continue;
     statusRect = candidate;
     break;
   }
+  if (!HasArea(statusRect)) statusRect = fallback;
   if (!HasArea(statusRect)) return;
-  ComPtr<ID2D1SolidColorBrush> statusShadow, statusBackground, statusBorder;
-  renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.5f), &statusShadow);
-  renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.025f, 0.055f, 0.09f, 0.92f), &statusBackground);
-  renderTarget_->CreateSolidColorBrush(waitingForUnits
-      ? D2D1::ColorF(1.0f, 0.67f, 0.16f, 1.0f)
-      : D2D1::ColorF(0.25f, 0.7f, 1.0f, 0.98f), &statusBorder);
-  RECT shadowRect = statusRect;
-  OffsetRect(&shadowRect, 0, 2);
-  renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(shadowRect), 8, 8), statusShadow.Get());
-  renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(statusRect), 8, 8), statusBackground.Get());
-  renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(ToD2D(statusRect), 8, 8), statusBorder.Get(), 1.5f);
-  RECT label = statusRect;
-  InflateRect(&label, -11, 0);
-  DrawText(status, ToD2D(label), 14, D2D1::ColorF(D2D1::ColorF::White),
-           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+  ComPtr<ID2D1SolidColorBrush> brush;
+  if (FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, .30f), &brush))) return;
+  RECT shadow = statusRect;
+  OffsetRect(&shadow, 0, 2);
+  renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(shadow), 10, 10), brush.Get());
+  const auto panelShape = D2D1::RoundedRect(ToD2D(statusRect), 10, 10);
+  brush->SetColor(D2D1::ColorF(0x141b27, .97f));
+  renderTarget_->FillRoundedRectangle(panelShape, brush.Get());
+  brush->SetColor(D2D1::ColorF(0x415069, .9f));
+  renderTarget_->DrawRoundedRectangle(panelShape, brush.Get(), 1);
+  constexpr SelectionMode modes[]{SelectionMode::Normal, SelectionMode::Window, SelectionMode::Unit};
+  constexpr const wchar_t* names[]{L"普通", L"窗口", L"单元"};
+  for (LONG i = 0; i < 3; ++i) {
+    const LONG x = statusRect.left + 6 + i * (cell + 6);
+    const RECT item{x, statusRect.top + 6, x + cell, statusRect.top + 32};
+    const bool active = modes[i] == mode_;
+    brush->SetColor(D2D1::ColorF(active ? 0x246fd4 : 0x222c3b));
+    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(item), 6, 6), brush.Get());
+    DrawText(names[i], ToD2D(item), 13, D2D1::ColorF(active ? 0xffffff : 0xb7c4d7),
+             DWRITE_TEXT_ALIGNMENT_CENTER, active ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_MEDIUM);
+  }
+  RECT caption{statusRect.left, statusRect.top + 33, statusRect.right, statusRect.top + 56};
+  const auto ink = D2D1::ColorF(0xc4d2e5);
+  DrawText(L"按空格切换模式", ToD2D(caption), 12, ink);
+  if (!detail.empty()) {
+    OffsetRect(&caption, 0, 20);
+    DrawText(detail, ToD2D(caption), 12, D2D1::ColorF(0x93c9ff));
+  }
 }
 
 RECT CaptureOverlay::SnapshotIconRect() const {
@@ -2256,7 +2285,7 @@ void CaptureOverlay::DrawSettingPreview() {
     return;
   }
   if (tool_ == Tool::MosaicBrush) {
-    renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.20f, .75f, 1.0f, .16f), &brush);
+    renderTarget_->CreateSolidColorBrush(MosaicPreviewColor(config_.mosaicStyle, .16f), &brush);
     renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.48f, .88f, 1.0f, .92f), &outline);
     const float radius = std::max(5.0f, size * .5f);
     renderTarget_->FillEllipse({{x, y}, radius, radius}, brush.Get());
@@ -2264,7 +2293,7 @@ void CaptureOverlay::DrawSettingPreview() {
     return;
   }
   if (tool_ == Tool::MosaicRectangle) {
-    renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.20f, .75f, 1.0f, .16f), &brush);
+    renderTarget_->CreateSolidColorBrush(MosaicPreviewColor(config_.mosaicStyle, .16f), &brush);
     renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.48f, .88f, 1.0f, .92f), &outline);
     const float width = std::clamp(72.0f + size * 2.0f, 48.0f, 180.0f);
     const float height = std::clamp(44.0f + size * 1.5f, 32.0f, 120.0f);
@@ -2737,6 +2766,7 @@ void CaptureOverlay::EndSelection(POINT point) {
 }
 
 void CaptureOverlay::BeginEditGesture(POINT point) {
+  if (settingPreview_) EndSettingPreview();
   const PointF local = longPreview_ ? LongPreviewToImage(point) : ToSelectionPoint(point);
   const bool inside = longPreview_
       ? Contains(RectF{0, 0, static_cast<float>(longCaptureResult_->width),
@@ -3213,37 +3243,18 @@ void CaptureOverlay::DrawDocument() {
     style.outline = false;
     return TextCommand{textOrigin_, std::wstring(kTextPlaceholder), style};
   };
-  std::vector<EditCommand> commands;
-  commands.reserve(document_.Size() + (textEdit_ ? 1u : 0u));
-  // Index in commands of the text command currently being edited (if any);
-  // its frosted backdrop is drawn immediately below that command.
-  std::optional<size_t> editingBackdropIndex;
-  for (size_t index = 0; index < document_.Size(); ++index) {
-    const EditCommand* command = document_.At(index);
-    if (!command) continue;
-    if (textEditingCommand_ && *textEditingCommand_ == index) {
-      if (!liveText.empty()) commands.emplace_back(TextCommand{textOrigin_, liveText, textInputStyle_});
-      else commands.emplace_back(placeholderCommand());
-      editingBackdropIndex = commands.size() - 1;
-      continue;
-    }
-    commands.push_back(*command);
+  // Read committed commands in place. Copying pen paths on every movement
+  // delayed the first preview after changing a tool on a busy canvas.
+  const auto commands = document_.Commands();
+  std::optional<EditCommand> editingCommand;
+  if (textEdit_) {
+    if (liveText.empty()) editingCommand = placeholderCommand();
+    else editingCommand = TextCommand{textOrigin_, std::move(liveText), textInputStyle_};
   }
-  if (textEdit_ && !textEditingCommand_) {
-    if (!liveText.empty()) commands.emplace_back(TextCommand{textOrigin_, liveText, textInputStyle_});
-    else commands.emplace_back(placeholderCommand());
-    editingBackdropIndex = commands.size() - 1;
-  }
-  if (previewCommand_) commands.push_back(*previewCommand_);
+  const size_t editIndex = textEditingCommand_.value_or(commands.size());
+  const size_t committedCount = commands.size() + (editingCommand && editIndex == commands.size());
   renderTarget_->PushAxisAlignedClip(ToD2D(selection_), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-  // Committed mosaics only: the in-flight stroke previews as a light overlay
-  // (same as the long-capture bar) and bakes into the layer on release.
-  std::vector<EditCommand> mosaicLayerCommands;
-  mosaicLayerCommands.reserve(document_.Size());
-  for (size_t index = 0; index < document_.Size(); ++index) {
-    if (const EditCommand* command = document_.At(index)) mosaicLayerCommands.push_back(*command);
-  }
-  const bool mosaicLayerDrawn = DrawMosaicLayer(mosaicLayerCommands);
+  const bool mosaicLayerDrawn = DrawMosaicLayer(commands);
   ComPtr<ID2D1StrokeStyle> roundStroke;
   if (d2dFactory_) {
     d2dFactory_->CreateStrokeStyle(
@@ -3274,29 +3285,28 @@ void CaptureOverlay::DrawDocument() {
     if (FAILED(sink->Close())) return;
     renderTarget_->DrawGeometry(geometry.Get(), brush.Get(), width, roundStroke.Get());
   };
-  const size_t committedCount = commands.size() - (previewCommand_ ? 1u : 0u);
-  for (size_t commandIndex = 0; commandIndex < commands.size(); ++commandIndex) {
-    const EditCommand& command = commands[commandIndex];
+  const size_t count = committedCount + previewCommand_.has_value();
+  for (size_t commandIndex = 0; commandIndex < count; ++commandIndex) {
+    const bool editing = editingCommand && commandIndex == editIndex;
+    const EditCommand& command = editing ? *editingCommand :
+        commandIndex == committedCount ? *previewCommand_ : commands[commandIndex];
     if (!std::holds_alternative<MosaicCommand>(command)) {
       const auto* text = std::get_if<TextCommand>(&command);
-      const bool editing = text && textEdit_ && editingBackdropIndex == commandIndex;
       if (editing) DrawTextEditBackdrop(*text);
       annotationLayer_.Draw(renderTarget_.Get(), d2dFactory_.Get(), dwriteFactory_.Get(), command,
                             static_cast<float>(selection_.left), static_cast<float>(selection_.top));
       if (editing) DrawTextCaret(*text);
     } else if (const auto* mosaic = std::get_if<MosaicCommand>(&command)) {
-      // Committed mosaics live in the baked layer; the in-flight stroke (the
-      // trailing preview command) always previews as a light blue trace, same
-      // as the long-capture bar.
+      // Show a solid mask immediately when covering sensitive pixels.
       const bool inFlight = commandIndex >= committedCount;
       if (inFlight || !mosaicLayerDrawn) {
         if (!mosaic->brush) {
           ComPtr<ID2D1SolidColorBrush> brush;
-          renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.2f, .75f, 1.0f, .30f), &brush);
+          renderTarget_->CreateSolidColorBrush(MosaicPreviewColor(mosaic->style), &brush);
           renderTarget_->FillRectangle(D2D1::RectF(selection_.left + mosaic->bounds.left, selection_.top + mosaic->bounds.top,
                                                     selection_.left + mosaic->bounds.right, selection_.top + mosaic->bounds.bottom), brush.Get());
         } else {
-          drawRoundPath(mosaic->points, D2D1::ColorF(.2f, .75f, 1.0f, .30f), mosaic->brushSize);
+          drawRoundPath(mosaic->points, MosaicPreviewColor(mosaic->style), mosaic->brushSize);
         }
       }
     }
@@ -4133,6 +4143,7 @@ void CaptureOverlay::DrawPropertyIcon(PropertyAction action, const RECT& rect) {
       break;
     case PropertyAction::MosaicPixel:
     case PropertyAction::MosaicBlur:
+    case PropertyAction::MosaicCover:
       // Three pixel cells and a solid cell.
       pen.RoundedRect(5.3f, 5.3f, 10.5f, 10.5f, 1.0f, 1.3f);
       pen.RoundedRect(13.5f, 5.3f, 18.7f, 10.5f, 1.0f, 1.3f);
@@ -4849,6 +4860,13 @@ void CaptureOverlay::DrawToolbar() {
     }
   }
 
+  if ((tool_ == Tool::MosaicBrush || tool_ == Tool::MosaicRectangle) &&
+      (ActiveMosaic() ? ActiveMosaic()->style : config_.mosaicStyle) == MosaicStyle::Cover) {
+    const auto row = PropertyLayout(false);
+    const auto ink = D2D1::ColorF(0xb7c4d7);
+    if (tool_ == Tool::MosaicRectangle) DrawText(L"矩形遮挡", ToD2D(row.left), 12, ink);
+    DrawText(L"纯黑 · 不透明", ToD2D(row.right), 12, ink);
+  }
   for (const PropertyButton& button : PropertyButtons()) {
     if (button.action == PropertyAction::FillToggle) {
       const auto& cell = button.rect;
@@ -4886,21 +4904,22 @@ void CaptureOverlay::DrawToolbar() {
       continue;
     }
     bool enabled = false;
-    const bool mosaic = button.action == PropertyAction::MosaicPixel || button.action == PropertyAction::MosaicBlur;
+    const bool mosaic = button.action == PropertyAction::MosaicPixel ||
+                        button.action == PropertyAction::MosaicBlur || button.action == PropertyAction::MosaicCover;
     const bool direction = button.action == PropertyAction::TextHorizontal || button.action == PropertyAction::TextVertical;
     if (mosaic || direction) {
-      const bool second = mosaic ? button.action == PropertyAction::MosaicBlur
-                                 : button.action == PropertyAction::TextVertical;
-      const bool active = mosaic ? (ActiveMosaic() ? ActiveMosaic()->style : config_.mosaicStyle) == MosaicStyle::Blur
-                                 : ActiveTextStyle()->vertical;
-      if (!second) {
+      const auto style = ActiveMosaic() ? ActiveMosaic()->style : config_.mosaicStyle;
+      const bool active = mosaic ? button.action == (style == MosaicStyle::Cover ? PropertyAction::MosaicCover :
+          style == MosaicStyle::Blur ? PropertyAction::MosaicBlur : PropertyAction::MosaicPixel)
+          : ActiveTextStyle()->vertical == (button.action == PropertyAction::TextVertical);
+      if (button.action == PropertyAction::MosaicPixel || button.action == PropertyAction::TextHorizontal) {
         RECT group = mosaic ? PropertyLayout(false).middle : PropertyLayout(true).left;
         if (direction) group.right = group.left + 2 * (group.right - group.left) / 3;
         drawFlatTile(group, D2D1::ColorF(.07f, .10f, .15f, .85f), 14);
       }
       RECT cell = button.rect;
       InflateRect(&cell, -2, -2);
-      if (active == second) drawFlatTile(cell, D2D1::ColorF(.12f, .55f, .95f, .98f), 12);
+      if (active) drawFlatTile(cell, D2D1::ColorF(.12f, .55f, .95f, .98f), 12);
       DrawText(button.label, ToD2D(cell), 12, D2D1::ColorF(.92f, .96f, 1, 1));
       continue;
     }
@@ -6440,7 +6459,7 @@ void CaptureOverlay::DrawLongCommandsTransformed(D2D1_POINT_2F origin, float sca
       // In-flight mosaic only: committed mosaics are baked into the pixels.
       const float mosaicWidth = visibleWidth(mosaic->brushSize);
       ComPtr<ID2D1SolidColorBrush> brush;
-      renderTarget_->CreateSolidColorBrush(D2D1::ColorF(.2f, .75f, 1.0f, .30f), &brush);
+      renderTarget_->CreateSolidColorBrush(MosaicPreviewColor(mosaic->style), &brush);
       if (mosaic->brush) {
         if (mosaic->points.size() == 1) {
           renderTarget_->FillEllipse(
@@ -6910,6 +6929,7 @@ void CaptureOverlay::UpdateTooltip(POINT point) {
     tooltipVisible_ = !tooltipText_.empty();
     return;
   }
+  if (!Contains(ToolbarRect(), point)) return;
   static constexpr std::array<const wchar_t*, 9> toolTips{{
       L"画笔", L"矩形", L"圆形", L"直线", L"箭头", L"文字", L"马赛克画笔", L"马赛克矩形", L"选择/调整"}};
   for (size_t index = 0; index < toolButtons_.size(); ++index) {
@@ -6947,6 +6967,7 @@ void CaptureOverlay::UpdateTooltip(POINT point) {
       case PropertyAction::FillOpacity: tooltipText_ = L"填充透明度"; break;
       case PropertyAction::MosaicPixel: tooltipText_ = L"像素化"; break;
       case PropertyAction::MosaicBlur: tooltipText_ = L"模糊"; break;
+      case PropertyAction::MosaicCover: tooltipText_ = L"纯黑覆盖，不透明、无羽化"; break;
       case PropertyAction::MosaicStrength: tooltipText_ = L"马赛克强度"; break;
       case PropertyAction::MosaicFeather: tooltipText_ = L"边缘羽化"; break;
       case PropertyAction::TextHorizontal: tooltipText_ = L"横排文字"; break;
@@ -6970,10 +6991,8 @@ void CaptureOverlay::UpdateTooltip(POINT point) {
     tooltipVisible_ = !tooltipText_.empty();
     return;
   }
-  if (Contains(ToolbarRect(), point)) {
-    tooltipText_ = L"拖动工具栏";
-    tooltipVisible_ = true;
-  }
+  tooltipText_ = L"拖动工具栏";
+  tooltipVisible_ = true;
 }
 
 void CaptureOverlay::DrawTooltip() {
@@ -7022,12 +7041,19 @@ std::vector<CaptureOverlay::PropertyButton> CaptureOverlay::PropertyButtons() co
     result.push_back({action, rect, L"", false, true});
   };
   if (tool_ == Tool::MosaicBrush || tool_ == Tool::MosaicRectangle) {
-    if (tool_ == Tool::MosaicRectangle) slider(PropertyAction::MosaicFeather, main.left);
-    slider(PropertyAction::MosaicStrength, main.right);
-    auto pixel = main.middle, blur = main.middle;
-    pixel.right = blur.left = (pixel.left + pixel.right) / 2;
-    result.push_back({PropertyAction::MosaicPixel, pixel, L"像素化"});
-    result.push_back({PropertyAction::MosaicBlur, blur, L"模糊"});
+    const auto style = ActiveMosaic() ? ActiveMosaic()->style : config_.mosaicStyle;
+    if (style != MosaicStyle::Cover) {
+      if (tool_ == Tool::MosaicRectangle) slider(PropertyAction::MosaicFeather, main.left);
+      slider(PropertyAction::MosaicStrength, main.right);
+    }
+    const auto cell = [&](LONG index) {
+      const auto& r = main.middle;
+      const LONG w = r.right - r.left;
+      return RECT{r.left + index * w / 3, r.top, r.left + (index + 1) * w / 3, r.bottom};
+    };
+    result.push_back({PropertyAction::MosaicPixel, cell(0), L"像素化"});
+    result.push_back({PropertyAction::MosaicBlur, cell(1), L"模糊"});
+    result.push_back({PropertyAction::MosaicCover, cell(2), L"覆盖"});
     return result;
   }
   slider(PropertyAction::Opacity, main.right);
@@ -7105,8 +7131,10 @@ void CaptureOverlay::ActivateProperty(PropertyAction action) {
       break;
     }
     case PropertyAction::MosaicPixel:
-    case PropertyAction::MosaicBlur: {
-      const auto mode = action == PropertyAction::MosaicPixel ? MosaicStyle::Pixel : MosaicStyle::Blur;
+    case PropertyAction::MosaicBlur:
+    case PropertyAction::MosaicCover: {
+      const auto mode = action == PropertyAction::MosaicCover ? MosaicStyle::Cover :
+                        action == PropertyAction::MosaicBlur ? MosaicStyle::Blur : MosaicStyle::Pixel;
       if (MosaicCommand* mosaic = ActiveMosaic()) {
         mosaic->style = mode;
         if (longPreview_) RebuildLongMosaicPixels();
@@ -7484,7 +7512,9 @@ void CaptureOverlay::ShowEditorContextMenu(POINT point) {
     AppendMenuW(style, MF_STRING | (activeStyle == MosaicStyle::Pixel ? MF_CHECKED : 0),
                 kContextMosaicPixel, L"像素化");
     AppendMenuW(style, MF_STRING | (activeStyle == MosaicStyle::Blur ? MF_CHECKED : 0),
-                kContextMosaicBlur, L"高斯模糊");
+                kContextMosaicBlur, L"模糊");
+    AppendMenuW(style, MF_STRING | (activeStyle == MosaicStyle::Cover ? MF_CHECKED : 0),
+                kContextMosaicCover, L"覆盖");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(style), L"马赛克样式");
   }
   if (tool_ == Tool::Text) {
@@ -7530,11 +7560,9 @@ void CaptureOverlay::ShowEditorContextMenu(POINT point) {
     shape->fillOpacity = command == kContextFillOpacityBase ? 0.0f :
         kContextOpacities[command - kContextFillOpacityBase - 1];
     if (configChanged_) configChanged_();
-  } else if (command == kContextMosaicPixel || command == kContextMosaicBlur) {
-    if (MosaicCommand* mosaic = ActiveMosaic())
-      mosaic->style = command == kContextMosaicPixel ? MosaicStyle::Pixel : MosaicStyle::Blur;
-    else config_.mosaicStyle = command == kContextMosaicPixel ? MosaicStyle::Pixel : MosaicStyle::Blur;
-    if (configChanged_) configChanged_();
+  } else if (command == kContextMosaicPixel || command == kContextMosaicBlur || command == kContextMosaicCover) {
+    ActivateProperty(command == kContextMosaicCover ? PropertyAction::MosaicCover :
+                     command == kContextMosaicBlur ? PropertyAction::MosaicBlur : PropertyAction::MosaicPixel);
   } else if (command == kContextTextHorizontal || command == kContextTextVertical) {
     ActiveTextStyle()->vertical = command == kContextTextVertical;
     if (configChanged_) configChanged_();

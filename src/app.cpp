@@ -178,6 +178,7 @@ Application::Application(HINSTANCE instance)
       configStore_(executablePath_) {}
 
 Application::~Application() {
+  if (editorConfigDirty_) SaveConfig();
   UnregisterHotkeys(); RemoveTrayIcon();
   if (settingsWindow_) DestroyWindow(settingsWindow_);
   if (settingsBackgroundBrush_) DeleteObject(settingsBackgroundBrush_);
@@ -294,7 +295,7 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case kCommandAutoStart:
           config_.launchAtLogin = !config_.launchAtLogin; UpdateAutoStart(); SaveConfig(); break;
         case kCommandAbout: {
-          std::wstring text = L"RC-ScreenShot 0.7.10\r\n\r\n原生 C++20 / DXGI / Direct2D 截图工具\r\n\r\n";
+          std::wstring text = L"RC-ScreenShot 0.7.11\r\n\r\n原生 C++20 / DXGI / Direct2D 截图工具\r\n\r\n";
           HRSRC resource = FindResourceW(instance_, MAKEINTRESOURCEW(101), RT_RCDATA);
           if (resource) {
             HGLOBAL loaded = LoadResource(instance_, resource);
@@ -357,7 +358,7 @@ void Application::StartCapture() {
   if (!desktopCapture_.Capture(snapshot, error)) { Notify(L"截图失败", error, NIIF_ERROR); return; }
   overlay_ = std::make_unique<CaptureOverlay>(instance_, std::move(snapshot), config_,
       [this](OverlayResult result) { PostMessageW(hwnd_, kOverlayDone, 0, reinterpret_cast<LPARAM>(new OverlayResult(std::move(result)))); },
-      [this] { SaveConfig(); });
+      [this] { editorConfigDirty_ = true; });
   if (!overlay_->Show(error)) { overlay_.reset(); Notify(L"截图失败", error, NIIF_ERROR); }
 }
 
@@ -416,13 +417,13 @@ void Application::StartBurstCapture() {
         [this](OverlayResult result) {
           PostMessageW(hwnd_, kOverlayDone, 0,
                        reinterpret_cast<LPARAM>(new OverlayResult(std::move(result))));
-        }, [this] { SaveConfig(); }, targetWorkArea);
+        }, [this] { editorConfigDirty_ = true; }, targetWorkArea);
   } else {
     overlay_ = std::make_unique<CaptureOverlay>(instance_, std::move(snapshots), config_,
         [this](OverlayResult result) {
           PostMessageW(hwnd_, kOverlayDone, 0,
                        reinterpret_cast<LPARAM>(new OverlayResult(std::move(result))));
-        }, [this] { SaveConfig(); }, targetWorkArea);
+        }, [this] { editorConfigDirty_ = true; }, targetWorkArea);
   }
   std::wstring error;
   if (!overlay_->Show(error)) {
@@ -469,6 +470,9 @@ void Application::ProcessOverlayResult(std::unique_ptr<OverlayResult> result) {
     }
   }
   overlay_.reset();
+  // Slider and palette changes are already live in config_. Coalesce their
+  // write-through file transaction until after the last interactive frame.
+  if (editorConfigDirty_) SaveConfig();
 }
 
 void Application::ShowSettings() {
@@ -1121,7 +1125,7 @@ bool Application::UpdateAutoStart(std::wstring* error) {
 void Application::SaveConfig() {
   std::wstring error;
   if (!configStore_.Save(config_, &error)) Notify(L"配置无法保存", error, NIIF_WARNING);
-  else config_.schemaVersion = 4;
+  else { config_.schemaVersion = 4; editorConfigDirty_ = false; }
 }
 
 void Application::Notify(std::wstring_view title, std::wstring_view message, DWORD flags) {

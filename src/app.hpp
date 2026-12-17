@@ -65,6 +65,7 @@ class Application {
   std::vector<int> registeredHotkeyIds_;
   std::vector<std::wstring> hotkeyErrors_;
   std::unique_ptr<CaptureOverlay> overlay_;
+  bool editorConfigDirty_ = false;
   DesktopCapture desktopCapture_;
   ImageExporter exporter_;
   HBRUSH settingsBackgroundBrush_ = nullptr;

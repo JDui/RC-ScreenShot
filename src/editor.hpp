@@ -52,6 +52,8 @@ struct ShapeCommand {
   float lineDensity = 1.0f;
 };
 
+uint32_t NewMosaicSeed();
+
 struct MosaicCommand {
   bool brush = true;
   std::vector<PointF> points;
@@ -64,6 +66,8 @@ struct MosaicCommand {
   // coverage fades from 0 half a feather outside the rect to 1 half inside it.
   // 0 keeps the legacy hard edge; brush strokes always ignore this value.
   float feather = 0.0f;
+  // Keep the same grain through repaint, undo, re-baking and export.
+  uint32_t noiseSeed = NewMosaicSeed();
 };
 
 struct TextCommand {
@@ -113,8 +117,8 @@ float PenMaximumWidth(const PenCommand& command);
 // its current strength so the band always matches the pixel block / blur look.
 float RectMosaicFeather(MosaicStyle style, int pixelSize, float blurRadius);
 
-// Applies only the destructive pixel/blur operations. Vector commands are rendered by Direct2D.
+// Applies raster edits and optionally records their coverage for HDR export. Vector commands are rendered by Direct2D.
 void ApplyMosaics(std::vector<uint8_t>& bgra, int width, int height, int stride,
-                  std::span<const EditCommand> commands);
+                  std::span<const EditCommand> commands, std::span<uint8_t> touched = {});
 
 }  // namespace rc

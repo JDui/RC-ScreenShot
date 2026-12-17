@@ -123,7 +123,8 @@ void TestConfigRoundTrip() {
   config.outputDirectory = L"我的截图";
   config.autoSaveOnCopy = true;
   config.frameEnabled = true;
-  config.mosaicStyle = rc::MosaicStyle::Blur;
+  config.mosaicStyle = rc::MosaicStyle::Cover;
+  config.mosaicFeather = 7.0f;
   config.text.size = 42;
   config.text.opacity = 0.75f;
   config.text.vertical = true;
@@ -145,7 +146,8 @@ void TestConfigRoundTrip() {
   CHECK(loaded.outputDirectory == L"我的截图");
   CHECK(loaded.autoSaveOnCopy);
   CHECK(loaded.frameEnabled);
-  CHECK(loaded.mosaicStyle == rc::MosaicStyle::Blur);
+  CHECK(loaded.mosaicStyle == rc::MosaicStyle::Cover);
+  CHECK(loaded.mosaicFeather == 7.0f);
   CHECK(loaded.text.size == 42);
   CHECK(std::abs(loaded.text.opacity - 0.75f) < 0.001f);
   CHECK(loaded.text.vertical);
@@ -390,6 +392,7 @@ void TestMosaic() {
   }
   const auto original = image;
   rc::MosaicCommand mosaic;
+  mosaic.noiseSeed = 0;
   mosaic.brush = false; mosaic.bounds = {8, 8, 24, 24}; mosaic.pixelSize = 8;
   std::vector<rc::EditCommand> commands{mosaic};
   rc::ApplyMosaics(image, width, height, stride, commands);
@@ -428,6 +431,7 @@ void TestMosaicBlur() {
   }
   const auto original = image;
   rc::MosaicCommand mosaic;
+  mosaic.noiseSeed = 0;
   mosaic.brush = false; mosaic.bounds = {8, 8, 40, 40};
   mosaic.style = rc::MosaicStyle::Blur; mosaic.blurRadius = 5.0f;
   std::vector<rc::EditCommand> commands{mosaic};
@@ -504,6 +508,7 @@ void TestMosaicFeather() {
   const auto original = image;
 
   rc::MosaicCommand mosaic;
+  mosaic.noiseSeed = 0;
   mosaic.brush = false;
   mosaic.bounds = {8, 8, 24, 24};
   mosaic.pixelSize = 8;
@@ -576,6 +581,7 @@ void TestMosaicFeather() {
   }
   const auto blurredOriginal = blurred;
   rc::MosaicCommand blurMosaic;
+  blurMosaic.noiseSeed = 0;
   blurMosaic.brush = false;
   blurMosaic.bounds = {8, 8, 40, 40};
   blurMosaic.style = rc::MosaicStyle::Blur;
@@ -616,6 +622,60 @@ void TestMosaicFeather() {
     const uint8_t* o = blurredOriginal.data() + static_cast<size_t>(y * blurStride + x * 4);
     CHECK(std::equal(p, p + 4, o));
   }
+}
+
+void TestMosaicCoverAndNoise() {
+  constexpr int width = 40, height = 32, stride = width * 4;
+  std::vector<uint8_t> source(static_cast<size_t>(stride * height), 0);
+  for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+    uint8_t* p = source.data() + static_cast<size_t>(y * stride + x * 4);
+    p[0] = static_cast<uint8_t>(40 + x * 3);
+    p[1] = static_cast<uint8_t>(70 + y * 2);
+    p[2] = 180; p[3] = 255;
+  }
+  const auto original = source;
+  rc::MosaicCommand cover;
+  cover.brush = false;
+  cover.bounds = {8, 6, 32, 26};
+  cover.style = rc::MosaicStyle::Cover;
+  cover.feather = 12.0f;
+  cover.noiseSeed = 0;
+  std::vector<rc::EditCommand> commands{cover};
+  rc::ApplyMosaics(source, width, height, stride, commands);
+  const auto at = [&](const std::vector<uint8_t>& image, int x, int y) {
+    return image.data() + static_cast<size_t>(y * stride + x * 4);
+  };
+  // Cover is a solid opaque black fill even when a nonzero feather is carried
+  // by the command; the outside remains byte-for-byte untouched.
+  for (const auto [x, y] : {std::pair{8, 16}, std::pair{12, 10}, std::pair{31, 25}}) {
+    const uint8_t* p = at(source, x, y);
+    CHECK(p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 255);
+  }
+  CHECK(std::equal(at(source, 2, 2), at(source, 2, 2) + 4, at(original, 2, 2)));
+
+  // A continuous brush path covers its joins, not just the sampled points.
+  rc::MosaicCommand brush = cover;
+  brush.brush = true; brush.bounds = {}; brush.points = {{8, 16}, {16, 16}, {24, 16}};
+  brush.brushSize = 10.0f; brush.feather = 0.0f;
+  std::vector<rc::EditCommand> brushCommands{brush};
+  auto brushed = original;
+  rc::ApplyMosaics(brushed, width, height, stride, brushCommands);
+  CHECK(at(brushed, 12, 16)[0] == 0 && at(brushed, 20, 16)[1] == 0);
+  CHECK(std::equal(at(brushed, 2, 2), at(brushed, 2, 2) + 4, at(original, 2, 2)));
+
+  // Noise is deterministic per command seed, while a different seed changes
+  // the covered pixels.  Seed zero explicitly selects the exact base filter.
+  rc::MosaicCommand noisy = cover;
+  noisy.style = rc::MosaicStyle::Pixel; noisy.feather = 0.0f; noisy.noiseSeed = 1234;
+  std::vector<rc::EditCommand> noisyCommands{noisy};
+  auto first = original, second = original, different = original;
+  rc::ApplyMosaics(first, width, height, stride, noisyCommands);
+  rc::ApplyMosaics(second, width, height, stride, noisyCommands);
+  noisy.noiseSeed = 5678; noisyCommands[0] = noisy;
+  rc::ApplyMosaics(different, width, height, stride, noisyCommands);
+  CHECK(first == second);
+  CHECK(first != different);
+  CHECK(std::equal(at(different, 2, 2), at(different, 2, 2) + 4, at(original, 2, 2)));
 }
 
 void TestUnitDetection() {
@@ -874,6 +934,41 @@ void TestCoordinatesAndHdrIntersection() {
   if (!renderedHdr) std::cerr << "HDR render error: " << rc::ToUtf8(error) << '\n';
   CHECK(renderedHdr);
   CHECK(image.hasHdr);
+}
+
+void TestHdrCoverBlackout() {
+  constexpr int width = 16, height = 16;
+  rc::DesktopSnapshot snapshot;
+  snapshot.virtualBounds = {0, 0, width, height};
+  snapshot.width = width; snapshot.height = height; snapshot.bgraStride = width * 4;
+  snapshot.bgra.resize(static_cast<size_t>(snapshot.bgraStride * height), 0);
+  for (size_t i = 3; i < snapshot.bgra.size(); i += 4) snapshot.bgra[i] = 255;
+  snapshot.hdrRgba.resize(static_cast<size_t>(width * height * 4), rc::FloatToHalf(2.0f));
+  snapshot.hasHdr = true;
+  snapshot.hdrRegions.push_back(snapshot.virtualBounds);
+
+  rc::MosaicCommand cover;
+  cover.brush = false;
+  cover.bounds = {4, 4, 12, 12};
+  cover.style = rc::MosaicStyle::Cover;
+  cover.feather = 9.0f;
+  cover.noiseSeed = 0;
+  rc::EditorDocument document;
+  document.Add(cover);
+  rc::ImageExporter exporter;
+  rc::RenderedImage rendered;
+  std::wstring error;
+  CHECK(exporter.Render(snapshot, snapshot.virtualBounds, document, rc::AppConfig{},
+                        rendered, error));
+  CHECK(rendered.hasHdr);
+  const auto hdrAt = [&](int x, int y, int channel) {
+    return rc::HalfToFloat(rendered.hdrRgba[(static_cast<size_t>(y) * width + x) * 4 + channel]);
+  };
+  for (int channel = 0; channel < 3; ++channel) {
+    CHECK(hdrAt(8, 8, channel) == 0.0f);
+    CHECK(hdrAt(4, 8, channel) == 0.0f);
+    CHECK(hdrAt(2, 2, channel) == 2.0f);
+  }
 }
 
 void TestJpegColorLayout() {
@@ -1179,6 +1274,7 @@ int wmain() {
   TestMosaic();
   TestMosaicBlur();
   TestMosaicFeather();
+  TestMosaicCoverAndNoise();
   TestUnitDetection();
   TestUnitDetectionRejectsFalseGrid();
   TestUnitDetectionAsymmetricGridOuterBounds();
@@ -1188,6 +1284,7 @@ int wmain() {
   TestUnitDetectionRealSettingsUi();
   TestUiaCandidateNormalization();
   TestCoordinatesAndHdrIntersection();
+  TestHdrCoverBlackout();
   TestFilenameAndHalfFloat();
   TestJpegColorLayout();
   TestScrollMatchDown();

@@ -2,7 +2,7 @@
   <img src="assets/rc-screenshot-logo.svg" width="98" height="98" alt="RC-ScreenShot">
   <h1>RC-ScreenShot</h1>
   <p>Windows 原生截图工具，支持单元选取、连续标注、连拍、滚动拼接和 Ultra HDR。</p>
-  <p><a href="https://github.com/JDui/RC-ScreenShot/releases/latest/download/RC-ScreenShot.exe"><strong>下载 Windows x64 便携版</strong></a> · <a href="https://github.com/JDui/RC-ScreenShot/releases/tag/v0.7.10">v0.7.10 更新记录</a></p>
+  <p><a href="https://github.com/JDui/RC-ScreenShot/releases/latest/download/RC-ScreenShot.exe"><strong>下载 Windows x64 便携版</strong></a> · <a href="https://github.com/JDui/RC-ScreenShot/releases/tag/v0.7.11">v0.7.11 更新记录</a></p>
 </div>
 
 ![在截图中用椭圆、箭头和文字标出热气球](assets/feature-editor.png)
@@ -13,7 +13,9 @@
 
 按 **`Ctrl+\`** 截图。拖动鼠标框选，按 `Ctrl+C` 复制或 `Ctrl+S` 保存。按 `Enter` 执行默认操作，`Esc` 逐级返回。
 
-框选前按 **空格** 循环切换三种模式。提示框会避开鼠标、当前目标和连拍面板，开始框选后自动隐藏。
+框选前按 **空格**，依次切换普通、窗口和单元模式。蓝色高亮表示当前模式。提示框会避开鼠标和连拍面板，优先显示在目标外，开始框选后自动隐藏。
+
+![单元模式高亮时的空格切换提示与层级说明](assets/feature-mode-hint.png)
 
 | 模式 | 怎么选 | 适合截取 |
 | --- | --- | --- |
@@ -71,9 +73,13 @@
 
 ![画笔的线宽、不透明度与防抖预览](assets/feature-pen-toolbar.png)
 
-**马赛克 · `M` 画笔 / `Shift+M` 框选**　左侧调整笔径或矩形边缘羽化，中间切换像素化与模糊，右侧调整强度。
+**马赛克 · `M` 画笔 / `Shift+M` 框选**　中间切换像素化、模糊和覆盖。像素化与模糊会叠加随机噪波，左侧调整笔径或矩形边缘羽化，右侧调整强度。
 
 ![马赛克画笔的笔径、处理方式与强度](assets/feature-mosaic-toolbar.png)
+
+**遮挡敏感内容时请选择「覆盖」**。像素化和模糊仍可能保留可辨认的细节。覆盖会将命中区域直接写成不透明纯黑，边缘不羽化。画笔模式下仍可调节笔径。
+
+![矩形覆盖模式使用纯黑色且不透明](assets/feature-cover-toolbar.png)
 
 ## 连拍与长截图
 
