@@ -44,15 +44,10 @@ constexpr UINT kScrollTickMs = 30;
 constexpr UINT kScrollStepMs = 120;
 constexpr int kScrollMinFrameWidth = 64;
 constexpr int kScrollMinFrameHeight = 120;
-// Settle probe: a frame grabbed while the page is still animating is a blend
-// of two scroll positions and stitches into a ghost, so the region is re-read
-// once after a short pause and the step is skipped while it keeps changing.
-constexpr UINT kScrollSettleDelayMs = 20;
-constexpr int kScrollMaxSettleWaits = 2;
-// The first step after start is always "unaligned" (the page has not moved
-// yet) and smooth-scroll animations take a few hundred ms, so allow several
-// unanswered wheels before declaring the page bottom reached.
-constexpr int kScrollMaxStuckSteps = 6;
+// A bounded settle period on every wheel. Never issue the next wheel
+// until the current viewport is accounted for.
+constexpr int kScrollMaxSettleWaits = 32;
+constexpr int kScrollMaxStuckSteps = 7;
 constexpr int kScrollMaxRows = 30000;
 constexpr size_t kScrollMaxBytes = 192ull * 1024 * 1024;
 // Vertical captures keep a rolling 2048-row window in the preview texture
@@ -5030,6 +5025,12 @@ void CaptureOverlay::EnterLongCaptureMode() {
 
 void CaptureOverlay::ExitLongCaptureMode() {
   if (scrollCapturing_) return;
+  if (longResumePending_) {
+    document_.Clear();
+    longResumePending_ = false;
+    scrollPrevious_ = {};
+    scrollImage_ = {};
+  }
   longCaptureMode_ = false;
   RestoreToolbar(editorToolbar_);
   InvalidateRect(hwnd_, nullptr, FALSE);
@@ -5203,8 +5204,7 @@ void CaptureOverlay::DrawCapturingBar(const RECT& toolbar) {
   DrawAccentPanel(ToD2D(finish), 9.0f);
   DrawLongActionGlyph(true, ToD2D(finish));
   DrawLongActionGlyph(false, ToD2D(cancel));
-  const wchar_t* hint = scrollEnded_ ? L"已到底部 · Enter 完成 · Esc 取消"
-                                     : L"Enter 完成 · Esc 取消";
+  const wchar_t* hint = ScrollStatus();
   DrawText(hint,
            D2D1::RectF(static_cast<float>(cancel.right + 10), static_cast<float>(cancel.top),
                        static_cast<float>(toolbar.right - 10), static_cast<float>(cancel.bottom)),
@@ -5220,45 +5220,36 @@ void CaptureOverlay::BeginScrollCapture(ScrollDirection direction) {
   selectedCommand_.reset();
   previewCommand_.reset();
 
-  scrollDirection_ = direction;
-  // Returning from the preview parks the stitched pixels so "another pass"
-  // appends to the same buffer; a fresh capture or a direction switch (the
-  // parked width would no longer match the frame) starts over.
-  const bool resume = longResumePending_ && !scrollPixels_.empty() &&
-                      scrollWidth_ == frameWidth && scrollStride_ == frameWidth * 4;
-  longResumePending_ = false;
+  const RECT region{selection_.left + snapshot_.virtualBounds.left,
+                    selection_.top + snapshot_.virtualBounds.top,
+                    selection_.right + snapshot_.virtualBounds.left,
+                    selection_.bottom + snapshot_.virtualBounds.top};
+  // A horizontal panorama is wider than its viewport. Resume against the
+  // original viewport, not the growing output dimensions.
+  const bool resume = longResumePending_ && direction == scrollDirection_ &&
+                      EqualRect(&region, &scrollRegion_) && !scrollImage_.bgra.empty() &&
+                      scrollPrevious_.width == frameWidth && scrollPrevious_.height == frameHeight;
   if (!resume) {
-    scrollWidth_ = frameWidth;
-    scrollStride_ = frameWidth * 4;
-    scrollHeight_ = 0;
-    scrollPixels_.clear();
-    scrollPreviewBitmap_.Reset();
-    scrollPreviewWidth_ = 0;
-    scrollPreviewHeight_ = 0;
-    scrollPreviewOffset_ = 0;
+    if (longResumePending_) document_.Clear();
+    scrollPrevious_ = {};
+    scrollLastShift_ = 0;
+    scrollImage_ = CropStitchedPixels(snapshot_.bgra.data(), snapshot_.width, snapshot_.height,
+                                      snapshot_.bgraStride, selection_.left, selection_.top,
+                                      selection_.right, selection_.bottom);
   }
-  scrollEnded_ = false;
-  scrollStuckCount_ = 0;
-  scrollLastShift_ = 0;
-  scrollSettleWaits_ = 0;
-  scrollSettleDisabled_ = false;
-  // Growth cap along the stitching axis: rows for vertical captures, columns
-  // for rightward ones, bounded by both a row/column count and a byte budget.
+  longResumePending_ = resume;
+  scrollDirection_ = direction;
+  scrollRegion_ = region;
+  scrollTarget_ = nullptr;
+  scrollFirstStep_ = true;
+  scrollFinishPending_ = false;
+  scrollStop_ = ScrollStop::None;
+  scrollStuckCount_ = scrollSettleWaits_ = 0;
+  scrollProbe_ = {};
   const int bytesPerUnit = (direction == ScrollDirection::Right ? frameHeight : frameWidth) * 4;
   scrollMaxRows_ = static_cast<int>(std::min<long long>(
       kScrollMaxRows, static_cast<long long>(kScrollMaxBytes / std::max(1, bytesPerUnit))));
-  scrollRegion_ = {selection_.left + snapshot_.virtualBounds.left,
-                   selection_.top + snapshot_.virtualBounds.top,
-                   selection_.right + snapshot_.virtualBounds.left,
-                   selection_.bottom + snapshot_.virtualBounds.top};
-  // Frame zero comes from the frozen snapshot, which matches the screen at
-  // capture time; later frames are grabbed live from the desktop.  A resumed
-  // pass already holds it as the parked head/tail of the stitched buffer.
-  if (!resume) {
-    AppendScrollRows(snapshot_.bgra.data() + static_cast<size_t>(selection_.top) * snapshot_.bgraStride +
-                         static_cast<size_t>(selection_.left) * 4,
-                     frameHeight, snapshot_.bgraStride);
-  }
+  RefreshScrollPreview();
 
   // Keep the bar out of the live capture area: everything inside the selection
   // becomes a hole in the overlay window (see ApplyScrollCaptureRegion), so a
@@ -5274,206 +5265,121 @@ void CaptureOverlay::BeginScrollCapture(ScrollDirection direction) {
   // BitBlt; the bar stays visible and a thumbnail preview grows beside the
   // selection.
   scrollCapturing_ = true;
-  ApplyScrollCaptureRegion();
+  if (!ApplyScrollCaptureRegion() || !SetTimer(hwnd_, kScrollTimer, kScrollTickMs, nullptr)) {
+    StopScrolling(ScrollStop::CaptureFailed);
+    return;
+  }
   SetFocus(hwnd_);
-
   scrollLastStep_ = std::chrono::steady_clock::now();
-  SetTimer(hwnd_, kScrollTimer, kScrollTickMs, nullptr);
-  // Wheel once immediately: otherwise the very first step captures a page that
-  // has not moved yet and is spent waiting for a scroll that never happened.
-  SendScrollWheel();
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 // Cut the selection out of the overlay window: the live page beneath shows
 // through the hole, receives real mouse input, and CaptureScreenRegion grabs
 // it instead of the frozen snapshot painted elsewhere.
-void CaptureOverlay::ApplyScrollCaptureRegion() {
-  if (!hwnd_ || !HasArea(selection_)) return;
+bool CaptureOverlay::ApplyScrollCaptureRegion() {
+  if (!hwnd_ || !HasArea(selection_)) return false;
   HRGN whole = CreateRectRgn(0, 0, snapshot_.width, snapshot_.height);
   HRGN hole = CreateRectRgn(selection_.left, selection_.top, selection_.right, selection_.bottom);
-  CombineRgn(whole, whole, hole, RGN_DIFF);
-  DeleteObject(hole);
-  if (!SetWindowRgn(hwnd_, whole, TRUE)) DeleteObject(whole);
+  const bool cut = whole && hole && CombineRgn(whole, whole, hole, RGN_DIFF) != ERROR;
+  if (hole) DeleteObject(hole);
+  if (cut && SetWindowRgn(hwnd_, whole, TRUE)) return true;  // window owns the region
+  if (whole) DeleteObject(whole);
+  return false;
 }
 
 void CaptureOverlay::ResetScrollCaptureRegion() {
   if (hwnd_) SetWindowRgn(hwnd_, nullptr, TRUE);
 }
 
-void CaptureOverlay::ScrollTick() {
-  if (!scrollCapturing_ || scrollEnded_) return;
-  const auto now = std::chrono::steady_clock::now();
-  // scrollSpeed acts as a pacing factor: 1.0 keeps the original cadence,
-  // 0.5 doubles the wait between steps, 2.0 halves it.  The base value is
-  // the historical default (kScrollStepMs) so the user-visible behaviour
-  // degrades gracefully if the config field is missing.
-  const float speed = std::clamp(config_.scrollSpeed, 0.1f, 4.0f);
-  const UINT stepMs = static_cast<UINT>(std::max(15.0f, kScrollStepMs / speed));
-  if (std::chrono::duration_cast<std::chrono::milliseconds>(now - scrollLastStep_).count() <
-      static_cast<long long>(stepMs)) {
-    return;
+const wchar_t* CaptureOverlay::ScrollStatus() const {
+  switch (scrollStop_) {
+    case ScrollStop::Stationary: return L"页面已停 · Enter 完成";
+    case ScrollStop::Alignment: return L"未能对齐 · Enter 保留已截部分";
+    case ScrollStop::Limit: return L"已达上限 · Enter 完成";
+    case ScrollStop::CaptureFailed: return L"采集中断 · Enter 保留已截部分";
+    default: return scrollFinishPending_ ? L"正在完成拼接…" : L"Enter 完成 · Esc 取消";
   }
-  scrollLastStep_ = now;
-  ScrollCaptureStep();
 }
 
-void CaptureOverlay::ScrollCaptureStep() {
-  DesktopSnapshot frame;
+void CaptureOverlay::StopScrolling(ScrollStop reason) {
+  scrollStop_ = reason;
+  KillTimer(hwnd_, kScrollTimer);
+  scrollProbe_ = {};
+  if (scrollFinishPending_) CommitScrollCapture();
+  else InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void CaptureOverlay::ScrollTick() {
+  if (!scrollCapturing_ || scrollStop_ != ScrollStop::None) return;
+  const auto now = std::chrono::steady_clock::now();
+  const float speed = std::clamp(config_.scrollSpeed, .1f, 4.f);
+  const auto delay = std::chrono::milliseconds(static_cast<int>(kScrollStepMs / speed));
+  if (!scrollFirstStep_ && now - scrollLastStep_ < delay) return;
+
+  DesktopSnapshot captured;
   std::wstring error;
-  if (!CaptureScreenRegion(scrollRegion_, frame, error)) {
-    // Transient BitBlt hiccups retry on the next tick; a persistent failure
-    // must still terminate through the stuck counter.
-    if (++scrollStuckCount_ >= kScrollMaxStuckSteps) {
-      scrollEnded_ = true;
-      KillTimer(hwnd_, kScrollTimer);
-      InvalidateRect(hwnd_, nullptr, FALSE);
-    }
+  if (!CaptureScreenRegion(scrollRegion_, captured, error) ||
+      captured.width != scrollRegion_.right - scrollRegion_.left ||
+      captured.height != scrollRegion_.bottom - scrollRegion_.top) {
+    if (++scrollStuckCount_ >= kScrollMaxStuckSteps) StopScrolling(ScrollStop::CaptureFailed);
     return;
   }
-  const int regionWidth = scrollRegion_.right - scrollRegion_.left;
-  const int regionHeight = scrollRegion_.bottom - scrollRegion_.top;
-  if (frame.width != regionWidth || frame.height != regionHeight) return;
-
-  // Settle probe first: aligning a frame that is still animating is how a
-  // stitched page ends up full of ghosts.
-  if (!scrollSettleDisabled_ && ScrollPageStillMoving(frame)) {
-    if (++scrollSettleWaits_ >= kScrollMaxSettleWaits) scrollSettleDisabled_ = true;
-    return;  // no wheel this tick: the next tick re-reads the same region
+  CroppedImage frame{captured.width, captured.height, captured.bgraStride, std::move(captured.bgra)};
+  // Probe on consecutive ticks, never Sleep on the overlay thread. Restart
+  // the stability check on every wheel, including pages with animated areas.
+  if (scrollProbe_.bgra.empty()) {
+    scrollProbe_ = std::move(frame);
+    return;
   }
-  scrollSettleWaits_ = 0;
-
-  // Content-based alignment: the frame is matched against the stitched buffer
-  // purely by its pixels -- per-line detail signatures screen every candidate
-  // offset, the survivors are scored per segment at full resolution, and the
-  // median across segments is what decides.  No seam blending is involved
-  // anywhere: the boundary is a hard cut at the exact offset the content
-  // reports, which is why there is nothing left to smear into a ghost.
-  ScrollMatch match;
-  if (scrollHeight_ > 0) {
-    ScrollHint hint;
-    hint.priorShift = scrollLastShift_;
-    switch (scrollDirection_) {
-      case ScrollDirection::Down:
-        match = MatchScrollDown(scrollPixels_.data(), scrollHeight_, scrollStride_,
-                                frame.bgra.data(), frame.height, frame.bgraStride,
-                                scrollWidth_, hint);
-        break;
-      case ScrollDirection::Up:
-        match = MatchScrollUp(scrollPixels_.data(), scrollHeight_, scrollStride_,
-                              frame.bgra.data(), frame.height, frame.bgraStride,
-                              scrollWidth_, hint);
-        break;
-      case ScrollDirection::Right:
-        match = MatchScrollRight(scrollPixels_.data(), scrollWidth_, scrollStride_,
-                                 frame.bgra.data(), frame.width, frame.bgraStride,
-                                 frame.height, hint);
-        break;
-    }
+  if (FramesDiffer(scrollProbe_.bgra.data(), scrollProbe_.stride, frame.bgra.data(),
+                   frame.stride, frame.width, frame.height)) {
+    scrollProbe_ = std::move(frame);
+    if (++scrollSettleWaits_ >= kScrollMaxSettleWaits) StopScrolling(ScrollStop::Alignment);
+    return;
   }
-  if (match.confident) {
-    scrollStuckCount_ = 0;
-    scrollLastShift_ = match.shift;
-    if (scrollDirection_ == ScrollDirection::Down) {
-      const int overlap = frame.height - match.shift;
-      if (scrollHeight_ + match.shift > scrollMaxRows_) scrollEnded_ = true;
-      else AppendScrollRows(frame.bgra.data() + static_cast<size_t>(overlap) * frame.bgraStride,
-                            match.shift, frame.bgraStride);
-    } else if (scrollDirection_ == ScrollDirection::Up) {
-      if (scrollHeight_ + match.shift > scrollMaxRows_) scrollEnded_ = true;
-      else PrependScrollRows(frame.bgra.data(), match.shift, frame.bgraStride);
-    } else {
-      const int overlap = frame.width - match.shift;
-      if (scrollWidth_ + match.shift > scrollMaxRows_) scrollEnded_ = true;
-      else AppendScrollColumns(frame.bgra.data(), frame.bgraStride, overlap, match.shift);
-    }
+
+  if (scrollPrevious_.bgra.empty()) {
+    // Use the live, settled page after cutting out the overlay. The frozen
+    // desktop may be several seconds old, especially after switching directions.
+    scrollImage_ = frame;
+    scrollPrevious_ = std::move(frame);
+    RefreshScrollPreview();
   } else {
-    // No trustworthy alignment: the page did not move (bottom reached), a
-    // scroll animation is still running, or the step jumped further than one
-    // viewport.  Keep wheeling -- the stuck counter decides when the page
-    // really refuses to scroll.
-    ++scrollStuckCount_;
+    const int dirtyFrom = std::max(0, scrollImage_.height - frame.height);
+    const auto match = StitchScrollFrame(scrollImage_, scrollPrevious_, frame, scrollDirection_,
+                                         {scrollLastShift_}, scrollMaxRows_);
+    if (match.limitReached) { StopScrolling(ScrollStop::Limit); return; }
+    if (match.confident) {
+      if (longResumePending_ && scrollDirection_ == ScrollDirection::Up)
+        document_.Translate(0, static_cast<float>(match.shift));
+      scrollLastShift_ = match.shift;
+      scrollPrevious_ = std::move(frame);
+      RefreshScrollPreview(dirtyFrom);
+    } else if (!(scrollFirstStep_ && match.identical)) {
+      // Keep the last trusted viewport and retry without sending another
+      // wheel. Otherwise an ambiguous step can skip an entire page.
+      scrollProbe_ = std::move(frame);
+      if (++scrollStuckCount_ >= kScrollMaxStuckSteps)
+        StopScrolling(match.identical ? ScrollStop::Stationary : ScrollStop::Alignment);
+      return;
+    }
   }
-  if (scrollStuckCount_ >= kScrollMaxStuckSteps) scrollEnded_ = true;
-  if (scrollEnded_) KillTimer(hwnd_, kScrollTimer);
-  else SendScrollWheel();
+  scrollFirstStep_ = false;
+  scrollProbe_ = {};
+  scrollStuckCount_ = scrollSettleWaits_ = 0;
+  if (scrollFinishPending_) { CommitScrollCapture(); return; }
+  if (!SendScrollWheel()) { StopScrolling(ScrollStop::CaptureFailed); return; }
+  scrollLastStep_ = std::chrono::steady_clock::now();
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-// True when the captured region is still changing.  The page is re-read after a
-// short pause; while the content keeps moving the frame is a blend of two
-// scroll positions and must not be stitched.  FramesDiffer scores per segment
-// and takes the median, so a single animated element (video, ad, caret) does
-// not hold the capture hostage.
-bool CaptureOverlay::ScrollPageStillMoving(const DesktopSnapshot& frame) {
-  ::Sleep(kScrollSettleDelayMs);
-  DesktopSnapshot probe;
-  std::wstring error;
-  if (!CaptureScreenRegion(scrollRegion_, probe, error)) return false;
-  if (probe.width != frame.width || probe.height != frame.height) return false;
-  return FramesDiffer(frame.bgra.data(), frame.bgraStride, probe.bgra.data(), probe.bgraStride,
-                      frame.width, frame.height);
-}
-
-void CaptureOverlay::AppendScrollRows(const uint8_t* rows, int count, int sourceStride) {
-  if (count <= 0 || !rows || sourceStride < scrollStride_) return;
-  const int oldHeight = scrollHeight_;
-  scrollPixels_.resize(static_cast<size_t>(scrollStride_) * (oldHeight + count));
-  // Row-wise copy: the source stride differs from the stitched stride for
-  // frame zero, which comes from the full-desktop frozen snapshot.
-  uint8_t* destination = scrollPixels_.data() + static_cast<size_t>(scrollStride_) * oldHeight;
-  for (int row = 0; row < count; ++row) {
-    memcpy(destination + static_cast<size_t>(scrollStride_) * row,
-           rows + static_cast<size_t>(sourceStride) * row, static_cast<size_t>(scrollStride_));
+void CaptureOverlay::RefreshScrollPreview(int dirtyFrom) {
+  switch (scrollDirection_) {
+    case ScrollDirection::Down: UpdateScrollPreviewTail(dirtyFrom); break;
+    case ScrollDirection::Up: UpdateScrollPreviewHead(); break;
+    case ScrollDirection::Right: UpdateScrollPreviewFull(); break;
   }
-  // No seam blend: the appended block is new page content that directly
-  // continues the accumulated tail, and the boundary was already pinned to the
-  // exact scroll offset by RefineScrollOverlap.  Blending the accumulated tail
-  // (old capture) against these rows (different page content) is what smeared
-  // the two captures into a ghost; a hard content cut is exact instead.
-  scrollHeight_ += count;
-  UpdateScrollPreviewTail(oldHeight);
-}
-
-void CaptureOverlay::PrependScrollRows(const uint8_t* rows, int count, int sourceStride) {
-  if (count <= 0 || !rows || sourceStride < scrollStride_) return;
-  const int oldHeight = scrollHeight_;
-  scrollPixels_.insert(scrollPixels_.begin(), static_cast<size_t>(scrollStride_) * count, 0);
-  for (int row = 0; row < count; ++row) {
-    memcpy(scrollPixels_.data() + static_cast<size_t>(scrollStride_) * row,
-           rows + static_cast<size_t>(sourceStride) * row, static_cast<size_t>(scrollStride_));
-  }
-  // Hard content cut: the prepended block is new page content and the boundary
-  // is pinned by RefineScrollOverlapReverse; blending it into the old head
-  // would smear two different captures together (ghost), so no blend runs.
-  scrollHeight_ = oldHeight + count;
-  UpdateScrollPreviewHead();
-}
-
-void CaptureOverlay::AppendScrollColumns(const uint8_t* frame, int frameStride, int fromColumn,
-                                          int count) {
-  if (count <= 0 || !frame || fromColumn < 0 || scrollHeight_ <= 0) return;
-  const int oldWidth = scrollWidth_;
-  const int newWidth = oldWidth + count;
-  const int newStride = newWidth * 4;
-  if (newStride < scrollStride_) return;
-  std::vector<uint8_t> stitched(static_cast<size_t>(newStride) * scrollHeight_);
-  for (int row = 0; row < scrollHeight_; ++row) {
-    uint8_t* destination = stitched.data() + static_cast<size_t>(newStride) * row;
-    memcpy(destination, scrollPixels_.data() + static_cast<size_t>(scrollStride_) * row,
-           static_cast<size_t>(oldWidth) * 4);
-    memcpy(destination + static_cast<size_t>(oldWidth) * 4,
-           frame + static_cast<size_t>(frameStride) * row + static_cast<size_t>(fromColumn) * 4,
-           static_cast<size_t>(count) * 4);
-  }
-  // Hard content cut: the appended columns are new page content directly
-  // continuing the trailing columns; the boundary is pinned by
-  // RefineScrollOverlapHorizontal, so no vertical seam blend runs (blending
-  // two different captures here is what caused column ghosting).
-  scrollPixels_.swap(stitched);
-  scrollWidth_ = newWidth;
-  scrollStride_ = newStride;
-  UpdateScrollPreviewFull();
 }
 
 ComPtr<ID2D1Bitmap> CaptureOverlay::EnsureScrollPreviewBitmap(int width, int height) {
@@ -5495,55 +5401,55 @@ ComPtr<ID2D1Bitmap> CaptureOverlay::EnsureScrollPreviewBitmap(int width, int hei
 }
 
 void CaptureOverlay::UpdateScrollPreviewTail(int appendedFrom) {
-  if (!renderTarget_ || scrollWidth_ <= 0 || scrollHeight_ <= 0) return;
+  if (!renderTarget_ || scrollImage_.width <= 0 || scrollImage_.height <= 0) return;
   // Downward captures: the texture holds a fixed tail window of the stitched
   // image so the capture can grow past the GPU's maximum bitmap size.
   const int capacity = std::clamp<int>(static_cast<int>(renderTarget_->GetMaximumBitmapSize()),
                                        1, kScrollPreviewRows);
-  if (!EnsureScrollPreviewBitmap(scrollWidth_, capacity)) return;
-  const int rows = std::min(scrollHeight_, capacity);
-  const int offset = scrollHeight_ - rows;
+  if (!EnsureScrollPreviewBitmap(scrollImage_.width, capacity)) return;
+  const int rows = std::min(scrollImage_.height, capacity);
+  const int offset = scrollImage_.height - rows;
   // When the window slides forward the whole texture is stale, not just the
   // newly appended rows.
   const int copyFrom = offset != scrollPreviewOffset_ ? offset
                                                       : std::max(offset, appendedFrom);
   scrollPreviewOffset_ = offset;
-  if (copyFrom >= scrollHeight_) return;
-  D2D1_RECT_U destination{0, static_cast<UINT>(copyFrom - offset), static_cast<UINT>(scrollWidth_),
+  if (copyFrom >= scrollImage_.height) return;
+  D2D1_RECT_U destination{0, static_cast<UINT>(copyFrom - offset), static_cast<UINT>(scrollImage_.width),
                           static_cast<UINT>(rows)};
   scrollPreviewBitmap_->CopyFromMemory(&destination,
-                                       scrollPixels_.data() +
-                                           static_cast<size_t>(scrollStride_) * copyFrom,
-                                       scrollStride_);
+                                       scrollImage_.bgra.data() +
+                                           static_cast<size_t>(scrollImage_.stride) * copyFrom,
+                                       scrollImage_.stride);
 }
 
 void CaptureOverlay::UpdateScrollPreviewHead() {
-  if (!renderTarget_ || scrollWidth_ <= 0 || scrollHeight_ <= 0) return;
+  if (!renderTarget_ || scrollImage_.width <= 0 || scrollImage_.height <= 0) return;
   // Upward captures grow at the head: the texture keeps the leading rows.
   const int capacity = std::clamp<int>(static_cast<int>(renderTarget_->GetMaximumBitmapSize()),
                                        1, kScrollPreviewRows);
-  if (!EnsureScrollPreviewBitmap(scrollWidth_, capacity)) return;
-  const int rows = std::min(scrollHeight_, capacity);
+  if (!EnsureScrollPreviewBitmap(scrollImage_.width, capacity)) return;
+  const int rows = std::min(scrollImage_.height, capacity);
   scrollPreviewOffset_ = 0;
-  D2D1_RECT_U destination{0, 0, static_cast<UINT>(scrollWidth_), static_cast<UINT>(rows)};
-  scrollPreviewBitmap_->CopyFromMemory(&destination, scrollPixels_.data(), scrollStride_);
+  D2D1_RECT_U destination{0, 0, static_cast<UINT>(scrollImage_.width), static_cast<UINT>(rows)};
+  scrollPreviewBitmap_->CopyFromMemory(&destination, scrollImage_.bgra.data(), scrollImage_.stride);
 }
 
 void CaptureOverlay::UpdateScrollPreviewFull() {
-  if (!renderTarget_ || scrollWidth_ <= 0 || scrollHeight_ <= 0) return;
+  if (!renderTarget_ || scrollImage_.width <= 0 || scrollImage_.height <= 0) return;
   // Rightward captures: the image grows horizontally, so the texture mirrors
   // the whole stitched area, keeping only the trailing columns when the width
   // would exceed the GPU's maximum bitmap size.
   const int maxWidth = static_cast<int>(renderTarget_->GetMaximumBitmapSize());
-  const int width = std::min(scrollWidth_, maxWidth);
-  if (!EnsureScrollPreviewBitmap(width, scrollHeight_)) return;
-  const int columnOffset = scrollWidth_ - width;
+  const int width = std::min(scrollImage_.width, maxWidth);
+  if (!EnsureScrollPreviewBitmap(width, scrollImage_.height)) return;
+  const int columnOffset = scrollImage_.width - width;
   scrollPreviewOffset_ = columnOffset;
-  D2D1_RECT_U destination{0, 0, static_cast<UINT>(width), static_cast<UINT>(scrollHeight_)};
+  D2D1_RECT_U destination{0, 0, static_cast<UINT>(width), static_cast<UINT>(scrollImage_.height)};
   scrollPreviewBitmap_->CopyFromMemory(&destination,
-                                       scrollPixels_.data() +
+                                       scrollImage_.bgra.data() +
                                            static_cast<size_t>(columnOffset) * 4,
-                                       scrollStride_);
+                                       scrollImage_.stride);
 }
 
 // The window below the selection center receives the wheel.  The overlay is a
@@ -5570,7 +5476,7 @@ HWND CaptureOverlay::FindScrollTarget(POINT point) const {
   return context.result;
 }
 
-void CaptureOverlay::SendScrollWheel() {
+bool CaptureOverlay::SendScrollWheel() {
   // Post the wheel straight to the window under the capture anchor; the
   // overlay keeps keyboard focus (Enter/Esc), so delivery must not depend on
   // the OS "scroll inactive windows" setting, which would otherwise route
@@ -5586,39 +5492,41 @@ void CaptureOverlay::SendScrollWheel() {
     message = WM_MOUSEHWHEEL;
     delta = WHEEL_DELTA;
   }
-  if (HWND target = FindScrollTarget(anchor)) {
-    PostMessageW(target, message, MAKEWPARAM(0, static_cast<WORD>(delta)),
-                 MAKELPARAM(anchor.x, anchor.y));
-    return;
-  }
-  INPUT input{};
-  input.type = INPUT_MOUSE;
-  input.mi.dwFlags = message == WM_MOUSEHWHEEL ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
-  input.mi.mouseData = static_cast<DWORD>(delta);
-  SendInput(1, &input, sizeof(INPUT));
+  HWND target = FindScrollTarget(anchor);
+  if (!target) return false;
+  const HWND root = GetAncestor(target, GA_ROOT);
+  if (!root || (scrollTarget_ && scrollTarget_ != root)) return false;
+  scrollTarget_ = root;
+  return PostMessageW(target, message, MAKEWPARAM(0, static_cast<WORD>(delta)),
+                      MAKELPARAM(anchor.x, anchor.y)) != FALSE;
 }
 
 void CaptureOverlay::FinishScrollCapture() {
   if (!scrollCapturing_) return;
+  if (scrollStop_ != ScrollStop::None) { CommitScrollCapture(); return; }
+  // Finish the outstanding step before opening the editor. No new wheel
+  // is issued after Enter, even when the target is still smooth-scrolling.
+  scrollFinishPending_ = true;
+  InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void CaptureOverlay::CommitScrollCapture() {
+  scrollFinishPending_ = false;
+  scrollProbe_ = {};
   KillTimer(hwnd_, kScrollTimer);
-  if (scrollHeight_ <= 0 || scrollWidth_ <= 0 || scrollPixels_.empty()) {
+  if (scrollImage_.height <= 0 || scrollImage_.width <= 0 || scrollImage_.bgra.empty()) {
     // Nothing stitchable: restore the window and stay on the direction bar.
     CancelScrollCapture();
     return;
   }
   scrollCapturing_ = false;
   ResetScrollCaptureRegion();
-  auto image = std::make_shared<LongCaptureImage>();
-  image->width = scrollWidth_;
-  image->height = scrollHeight_;
-  image->stride = scrollStride_;
-  image->bgra = std::move(scrollPixels_);
-  longCaptureResult_ = std::move(image);
+  longCaptureResult_ = std::make_shared<LongCaptureImage>(std::move(scrollImage_));
+  scrollImage_ = {};
   scrollPreviewBitmap_.Reset();
   scrollPreviewWidth_ = 0;
   scrollPreviewHeight_ = 0;
   scrollPreviewOffset_ = 0;
-  scrollHeight_ = 0;
   SaveToolbar(captureToolbar_);
   const RECT source = ToolbarRect();
   longCaptureMode_ = false;
@@ -5634,14 +5542,13 @@ void CaptureOverlay::CancelScrollCapture() {
   if (!scrollCapturing_) return;
   KillTimer(hwnd_, kScrollTimer);
   scrollCapturing_ = false;
-  scrollEnded_ = false;
-  scrollStuckCount_ = 0;
-  scrollLastShift_ = 0;
-  scrollSettleWaits_ = 0;
-  scrollSettleDisabled_ = false;
-  scrollPixels_.clear();
-  scrollPixels_.shrink_to_fit();
-  scrollHeight_ = 0;
+  scrollStop_ = ScrollStop::None;
+  scrollFinishPending_ = false;
+  scrollProbe_ = {};
+  scrollPrevious_ = {};
+  scrollImage_ = {};
+  if (longResumePending_) document_.Clear();
+  longResumePending_ = false;
   scrollPreviewBitmap_.Reset();
   scrollPreviewWidth_ = 0;
   scrollPreviewHeight_ = 0;
@@ -5664,6 +5571,13 @@ void CaptureOverlay::EnterLongPreview() {
   commandAdjustment_ = SelectionAdjustment::None;
   commandBeforeAdjust_.reset();
   longMosaicBase_.clear();
+  if (longResumePending_ && (document_.CanRedo() ||
+      std::any_of(document_.Commands().begin(), document_.Commands().end(),
+          [](const EditCommand& item) { return std::holds_alternative<MosaicCommand>(item); }))) {
+    longMosaicBase_ = longCaptureResult_->bgra;
+    ApplyMosaics(longCaptureResult_->bgra, longCaptureResult_->width, longCaptureResult_->height,
+                 longCaptureResult_->stride, document_.Commands());
+  }
   // Lock the preview viewport to the monitor the user is looking at right now
   // (the cursor was over the capturing region when finish was hit).  Tracking
   // it every frame would let a wandering cursor drag the preview off-screen.
@@ -5740,16 +5654,10 @@ void CaptureOverlay::BeginLongPreviewStage(LongPreviewStage stage) {
 // -- recapturing from the full image is the expected way to undo it.
 void CaptureOverlay::ExitLongPreviewToBar() {
   if (!longPreview_) return;
-  // Mosaics are baked into the parked pixels; freeze them so a later resume
-  // never re-applies them (their base cannot survive another stitching pass).
-  if (!longMosaicBase_.empty()) {
-    for (size_t index = document_.Size(); index > 0; --index) {
-      const EditCommand* command = document_.At(index - 1);
-      if (command && std::holds_alternative<MosaicCommand>(*command)) document_.Remove(index - 1);
-    }
-    longMosaicBase_.clear();
-  }
+  // Resume with the unmarked panorama, then reapply the editor commands
+  // after merging. Otherwise overlap repair can expose a redacted pixel.
   auto image = std::move(longCaptureResult_);
+  if (image && !longMosaicBase_.empty()) image->bgra = std::move(longMosaicBase_);
   longPreview_ = false;
   longPreviewStage_ = LongPreviewStage::View;
   longPreviewTiles_.clear();
@@ -5758,25 +5666,11 @@ void CaptureOverlay::ExitLongPreviewToBar() {
   longCropApplied_ = {};
   longCropAppliedValid_ = false;
   longCropChanged_ = false;
-  if (image) {
-    scrollWidth_ = image->width;
-    scrollStride_ = image->stride;
-    scrollHeight_ = image->height;
-    scrollPixels_ = std::move(image->bgra);
-  }
+  if (image) scrollImage_ = std::move(*image);
   longResumePending_ = true;
   longCaptureMode_ = true;
   RestoreToolbar(captureToolbar_);
-  scrollEnded_ = false;
-  scrollStuckCount_ = 0;
-  scrollLastShift_ = 0;
-  scrollSettleWaits_ = 0;
-  scrollSettleDisabled_ = false;
-  switch (scrollDirection_) {
-    case ScrollDirection::Up: UpdateScrollPreviewHead(); break;
-    case ScrollDirection::Right: UpdateScrollPreviewFull(); break;
-    case ScrollDirection::Down: UpdateScrollPreviewTail(scrollHeight_); break;
-  }
+  scrollStop_ = ScrollStop::None;
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -6796,7 +6690,8 @@ RECT CaptureOverlay::ScrollPreviewPanelRect() const {
     if (IntersectRect(&overlap, &candidate, &toolbar)) continue;
     return candidate;
   }
-  // No fully free spot: clamp the beside-selection panel into the work area.
+  // A clipped preview would look like missing rows. Only show a full panel
+  // outside the live region and the toolbar.
   RECT fallback = candidates.front();
   const int width = fallback.right - fallback.left;
   const int height = fallback.bottom - fallback.top;
@@ -6808,6 +6703,9 @@ RECT CaptureOverlay::ScrollPreviewPanelRect() const {
                                      static_cast<int>(work.bottom) - height));
   fallback.right = fallback.left + width;
   fallback.bottom = fallback.top + height;
+  RECT collision{};
+  if (IntersectRect(&collision, &fallback, &selection_) ||
+      IntersectRect(&collision, &fallback, &toolbar)) return {};
   return fallback;
 }
 
@@ -6829,8 +6727,8 @@ void CaptureOverlay::DrawScrollPreviewPanel() {
   DrawText(L"长截图预览", D2D1::RectF(left + 12, top + 5, left + width * 0.5f, top + 27),
            13, D2D1::ColorF(.96f, .98f, 1.0f, 1), DWRITE_TEXT_ALIGNMENT_LEADING,
            DWRITE_FONT_WEIGHT_SEMI_BOLD);
-  const std::wstring dimensions = std::to_wstring(scrollWidth_) + L" × " +
-                                  std::to_wstring(std::max(0, scrollHeight_)) + L" px";
+  const std::wstring dimensions = std::to_wstring(scrollImage_.width) + L" × " +
+                                  std::to_wstring(std::max(0, scrollImage_.height)) + L" px";
   DrawText(dimensions, D2D1::RectF(left + width * 0.5f, top + 5, left + width - 12, top + 27),
            11, D2D1::ColorF(.62f, .72f, .86f, 1), DWRITE_TEXT_ALIGNMENT_TRAILING);
 
@@ -6840,10 +6738,11 @@ void CaptureOverlay::DrawScrollPreviewPanel() {
     const float bodyHeight = body.bottom - body.top;
     // Contain-fit the texture window (tail for down, head for up, the whole
     // image for rightward captures) inside the panel body.
+    const int validHeight = std::min(scrollPreviewHeight_, scrollImage_.height);
     const float scale = std::min(bodyWidth / scrollPreviewWidth_,
-                                 bodyHeight / scrollPreviewHeight_);
+                                 bodyHeight / validHeight);
     const float drawWidth = scrollPreviewWidth_ * scale;
-    const float drawHeight = scrollPreviewHeight_ * scale;
+    const float drawHeight = validHeight * scale;
     const D2D1_RECT_F destination{body.left + (bodyWidth - drawWidth) * 0.5f,
                                   body.top + (bodyHeight - drawHeight) * 0.5f,
                                   body.left + (bodyWidth + drawWidth) * 0.5f,
@@ -6852,12 +6751,11 @@ void CaptureOverlay::DrawScrollPreviewPanel() {
     renderTarget_->DrawBitmap(scrollPreviewBitmap_.Get(), destination, 1.0f,
                               D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                               D2D1::RectF(0, 0, static_cast<float>(scrollPreviewWidth_),
-                                          static_cast<float>(scrollPreviewHeight_)));
+                                          static_cast<float>(validHeight)));
     renderTarget_->PopAxisAlignedClip();
   }
-  const std::wstring status = scrollEnded_
-                                  ? L"已到底部 · Enter 完成 · Esc 取消"
-                                  : L"滚动中 · Enter 完成 · Esc 取消";
+  const wchar_t* status = scrollStop_ == ScrollStop::None && !scrollFinishPending_
+                              ? L"滚动中 · Enter 完成 · Esc 取消" : ScrollStatus();
   DrawText(status, D2D1::RectF(left + 10, top + height - 26, left + width - 10,
                                top + height - 6),
            11, D2D1::ColorF(.62f, .72f, .86f, 1));

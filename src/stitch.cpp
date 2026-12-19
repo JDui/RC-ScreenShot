@@ -36,277 +36,316 @@ inline const uint8_t* At(const LineView& view, int line, int elem) {
          static_cast<std::ptrdiff_t>(elem) * view.elemStride;
 }
 
-inline int Luma(const uint8_t* pixel) {
-  return (77 * static_cast<int>(pixel[2]) + 150 * static_cast<int>(pixel[1]) +
-          29 * static_cast<int>(pixel[0])) >> 8;
+int Difference(const uint8_t* a, const uint8_t* b) {
+  return std::abs(a[0] - b[0]) + std::abs(a[1] - b[1]) + std::abs(a[2] - b[2]);
 }
 
-// Per-line brightness and horizontal-detail signatures: cheap 1D projections
-// that survive a pure translation, used to screen every candidate offset
-// before any expensive 2D comparison runs.
-struct LineProfile {
-  std::vector<float> mean;
-  std::vector<float> edge;
+// The previous *raw* viewport and this one share screen coordinates. Stationary
+// pixels are not votes for a scroll, even when they have high contrast.
+constexpr int kStill = 9;  // sum of absolute RGB differences
+constexpr int kMinOverlap = 16;
+
+bool Moving(const LineView& previous, const LineView& frame, int y, int x) {
+  return Difference(At(previous, y, x), At(frame, y, x)) > kStill;
+}
+
+struct Candidate {
+  int shift;
+  int votes;
+  double error = 255;
+  int support = 0;
 };
 
-void BuildProfile(const LineView& view, int firstLine, int lineCount, LineProfile& out) {
-  out.mean.assign(static_cast<size_t>(lineCount), 0.0f);
-  out.edge.assign(static_cast<size_t>(lineCount), 0.0f);
-  constexpr int kStep = 2;  // every other element is plenty for a projection
-  for (int index = 0; index < lineCount; ++index) {
-    const int line = firstLine + index;
-    long long sum = 0;
-    long long gradient = 0;
-    int samples = 0;
-    int previous = Luma(At(view, line, 0));
-    for (int elem = kStep; elem < view.elemCount; elem += kStep) {
-      const int value = Luma(At(view, line, elem));
-      sum += value;
-      gradient += std::abs(value - previous);
-      previous = value;
-      ++samples;
-    }
-    if (samples > 0) {
-      out.mean[static_cast<size_t>(index)] = static_cast<float>(sum) / samples;
-      out.edge[static_cast<size_t>(index)] = static_cast<float>(gradient) / samples;
+// Verify on a separate, denser grid. Empty margins, sticky chrome and repeated
+// whitespace neither reward nor penalize a shift. Require agreement spread
+// across the viewport, rather than a match to a single blinking control.
+void Verify(Candidate& candidate, const LineView& old, const LineView& frame) {
+  const int shift = candidate.shift;
+  const int begin = std::max(0, -shift);
+  const int end = std::min(frame.lineCount, frame.lineCount - shift);
+  int left = frame.elemCount, right = 0, top = end, bottom = begin;
+  int tested = 0;
+  double error = 0;
+  const int dy = std::max(1, (end - begin) / 512);
+  const int dx = std::max(1, frame.elemCount / 128);
+  for (int y = begin; y < end; y += dy) {
+    for (int x = dx / 2; x < frame.elemCount; x += dx) {
+      if (!Moving(old, frame, y, x) || !Moving(old, frame, y + shift, x)) continue;
+      const int diff = Difference(At(frame, y, x), At(old, y + shift, x));
+      ++tested;
+      error += std::min(120, diff);
+      if (diff <= 18) {
+        ++candidate.support;
+        left = std::min(left, x); right = std::max(right, x);
+        top = std::min(top, y); bottom = std::max(bottom, y);
+      }
     }
   }
+  if (tested < 12 || candidate.support * 5 < tested * 3 ||
+      (right - left < frame.elemCount / 6 && bottom - top < (end - begin) / 6) ||
+      right - left < std::min(16, frame.elemCount / 5) ||
+      bottom - top < std::min(16, (end - begin) / 4)) return;
+  candidate.error = error / (3.0 * tested);
 }
 
-// Tuning constants.  Residuals are mean per-channel absolute differences on a
-// 0-255 scale, so everything below ~2 means "pixel identical".
-constexpr int kMinOverlap = 2;          // never align on fewer than this many lines
-constexpr int kMinConfidentOverlap = 16;  // below this the match must be perfect
-constexpr int kShortlist = 10;          // candidates surviving the 1D screening
-constexpr int kRefineBand = 96;         // seam-adjacent lines re-scored at 1:1
-constexpr int kSegmentTarget = 96;      // pixels per voting segment
-constexpr int kMaxSegments = 8;
-constexpr double kRowDiffCap = 40.0;    // per-line cap: one animated line cannot drown the rest
-constexpr double kResidualAccept = 12.0;
-constexpr double kResidualPerfect = 1.5;
-constexpr double kMinMargin = 0.10;
-constexpr double kIdenticalResidual = 2.0;
-constexpr double kPriorPenalty = 1.5;   // diff units, worst case over half a frame
-// Difference units the winner must lead the runner-up by to count as decisive.
-// Measured on an absolute scale rather than as a ratio: when two offsets both
-// match perfectly (a page whose rows repeat) the ratio says "ambiguous" only
-// by accident of floating point, while the absolute lead is plainly zero.
-constexpr double kMarginScale = 3.0;
-
-// Robust 2D score for one candidate offset.
-//
-// The overlap is compared line by line, but the buffer is split into segments
-// across the *other* axis and each segment votes with a trimmed mean of its
-// per-line differences.  The score is the median across segments, so sticky
-// headers, fixed sidebars, video panels and other regions that refuse to
-// scroll are outvoted instead of dragging the whole match off by a few pixels
-// -- which is precisely what used to smear a ghost band across the seam.
-//
-// `from`/`to` bound the compared lines inside the overlap so the caller can
-// either score the whole overlap (coarse pass) or only the seam-adjacent band
-// (1:1 refinement).
-double RobustScore(const LineView& frame, const LineView& accumulated, int shift, int from,
-                   int to, int lineStep, int elemStep) {
-  const int overlap = frame.lineCount - shift;
-  if (overlap <= 0) return 255.0;
-  from = std::max(0, from);
-  to = std::min(overlap, to);
-  if (to <= from) return 255.0;
-  const int segments = std::clamp(frame.elemCount / kSegmentTarget, 1, kMaxSegments);
-  std::vector<double> sums(static_cast<size_t>(segments), 0.0);
-  int lines = 0;
-  for (int index = from; index < to; index += lineStep) {
-    const int accLine = accumulated.lineCount - overlap + index;
-    if (accLine < 0 || accLine >= accumulated.lineCount) continue;
-    const uint8_t* f = At(frame, index, 0);
-    const uint8_t* a = At(accumulated, accLine, 0);
-    for (int segment = 0; segment < segments; ++segment) {
-      const int first = segment * frame.elemCount / segments;
-      const int last = (segment + 1) * frame.elemCount / segments;
-      long long total = 0;
-      int samples = 0;
-      for (int elem = first; elem < last; elem += elemStep) {
-        const uint8_t* pf = f + static_cast<std::ptrdiff_t>(elem) * frame.elemStride;
-        const uint8_t* pa = a + static_cast<std::ptrdiff_t>(elem) * accumulated.elemStride;
-        total += std::abs(static_cast<int>(pf[0]) - static_cast<int>(pa[0])) +
-                 std::abs(static_cast<int>(pf[1]) - static_cast<int>(pa[1])) +
-                 std::abs(static_cast<int>(pf[2]) - static_cast<int>(pa[2]));
-        samples += 3;
+ScrollMatch MatchLines(LineView frame, LineView old, int prior) {
+  ScrollMatch result;
+  const int lines = frame.lineCount;
+  if (!frame.valid() || !old.valid() || old.lineCount < lines || lines < kMinOverlap + 1) return result;
+  old.base = At(old, old.lineCount - lines, 0);
+  old.lineCount = lines;
+  // Never accept a tiny accidental overlap at the edge of a blank page.
+  const int limit = lines - std::max(kMinOverlap, lines / 4);
+  std::vector<int> votes(static_cast<size_t>(2 * limit + 1));
+  const int lane = std::max(1, frame.elemCount / 56);
+  const int band = std::max(4, lines / 24);
+  int changed = 0, anchors = 0;
+  // Sample one moving edge per cell. Search in both directions: a backscroll
+  // must not be mistaken for the next occurrence of a similar list item.
+  for (int x = lane / 2; x < frame.elemCount; x += lane) {
+    for (int start = 1; start < lines - 1; start += band) {
+      int best = 0, edge = kStill;
+      for (int y = start; y < std::min(start + band, lines - 1); ++y) {
+        if (!Moving(old, frame, y, x)) continue;
+        ++changed;
+        const auto* p = At(frame, y, x);
+        const int strength = std::max(Difference(p, At(frame, y - 1, x)),
+                                      Difference(p, At(frame, y + 1, x)));
+        if (strength > edge) { best = y; edge = strength; }
       }
-      if (samples > 0)
-        sums[static_cast<size_t>(segment)] +=
-            std::min(kRowDiffCap, static_cast<double>(total) / samples);
+      if (!best) continue;
+      ++anchors;
+      const auto* center = At(frame, best, x);
+      const int last = std::min(lines - 2, best + limit);
+      for (int row = std::max(1, best - limit); row <= last; ++row) {
+        if (row == best || Difference(center, At(old, row, x)) > 18) continue;
+        if (!Moving(old, frame, row, x)) continue;
+        const int neighbors = Difference(At(frame, best - 1, x), At(old, row - 1, x)) +
+                              Difference(At(frame, best + 1, x), At(old, row + 1, x));
+        if (neighbors <= 36) ++votes[static_cast<size_t>(limit + row - best)];
+      }
     }
-    ++lines;
   }
-  if (lines <= 0) return 255.0;
-  std::vector<double> scores(sums.size());
-  for (size_t index = 0; index < sums.size(); ++index) scores[index] = sums[index] / lines;
-  const size_t middle = scores.size() / 2;
-  std::nth_element(scores.begin(), scores.begin() + middle, scores.end());
-  return scores[middle];
-}
-
-// Coarse-to-fine matcher over a pair of line views.  See MatchScroll* for the
-// direction-specific wiring.
-class LineMatcher {
- public:
-  LineMatcher(LineView frame, LineView accumulated, int priorShift)
-      : frame_(frame), accumulated_(accumulated), prior_(priorShift) {}
-
-  ScrollMatch Run() {
-    ScrollMatch result;
-    if (!frame_.valid() || !accumulated_.valid()) return result;
-    const int lines = frame_.lineCount;
-    const int profileLines = std::min(lines, accumulated_.lineCount);
-    if (profileLines <= 0) return result;
-    BuildProfile(frame_, 0, lines, frameProfile_);
-    BuildProfile(accumulated_, accumulated_.lineCount - profileLines, profileLines,
-                 accumulatedProfile_);
-
-    // Pass 0 -- did the page move at all?  A static viewport means the wheel
-    // never landed or the page hit its end; reporting that explicitly keeps a
-    // confident-looking false match from appending duplicate content.
-    if (profileLines >= lines) {
-      const double still = RobustScore(frame_, accumulated_, 0, 0, lines, 2, 2);
-      if (still <= kIdenticalResidual) {
-        result.identical = true;
-        result.residual = still;
-        return result;
-      }
-    }
-
-    // Pass 1 -- screen every plausible offset with the 1D projections.  This
-    // is O(lines^2) on tiny arrays, cheap enough to run exhaustively, and it
-    // keeps the expensive 2D pass down to a handful of candidates.
-    const int minShift = std::max(1, lines - profileLines);
-    const int maxShift = lines - kMinOverlap;
-    if (minShift > maxShift) return result;
-    std::vector<double> profileScore(static_cast<size_t>(maxShift + 1), 255.0);
-    std::vector<int> candidates;
-    candidates.reserve(static_cast<size_t>(maxShift - minShift + 1));
-    for (int shift = minShift; shift <= maxShift; ++shift) {
-      profileScore[static_cast<size_t>(shift)] = ProfileScore(shift);
-      candidates.push_back(shift);
-    }
-    std::sort(candidates.begin(), candidates.end(), [&](int a, int b) {
-      return profileScore[static_cast<size_t>(a)] < profileScore[static_cast<size_t>(b)];
-    });
-    std::vector<int> shortlist;
-    for (int shift : candidates) {
-      if (static_cast<int>(shortlist.size()) >= kShortlist) break;
-      shortlist.push_back(shift);
-    }
-    // The motion model always gets a seat: on periodic pages the projections
-    // cannot tell two offsets apart and the rhythm of previous steps is the
-    // only reliable witness.
-    if (prior_ >= minShift && prior_ <= maxShift &&
-        std::find(shortlist.begin(), shortlist.end(), prior_) == shortlist.end()) {
-      shortlist.push_back(prior_);
-    }
-
-    // Pass 2 -- full 2D scoring of the survivors, with the motion model as a
-    // mild penalty so a plateau breaks toward the expected step size.
-    std::vector<double> raw(shortlist.size(), 255.0);
-    std::vector<double> penalized(shortlist.size(), 255.0);
-    size_t bestIndex = 0;
-    for (size_t index = 0; index < shortlist.size(); ++index) {
-      const int shift = shortlist[index];
-      raw[index] = RobustScore(frame_, accumulated_, shift, 0, lines - shift, 2, 2);
-      penalized[index] = raw[index] + PriorPenalty(shift, lines);
-      if (penalized[index] < penalized[bestIndex]) bestIndex = index;
-    }
-    int best = shortlist[bestIndex];
-
-    // Pass 3 -- re-score the seam-adjacent band at 1:1 for the winner and its
-    // immediate neighbours.  A one-line slip is most visible right at the
-    // boundary, and this is the last chance to catch it.
-    const int band = std::min(kRefineBand, lines - best);
-    if (band >= 8) {
-      double bestBand = RobustScore(frame_, accumulated_, best, lines - best - band,
-                                    lines - best, 1, 1);
-      for (int delta = -1; delta <= 1; delta += 2) {
-        const int shift = best + delta;
-        if (shift < minShift || shift > maxShift) continue;
-        const int candidateBand = std::min(kRefineBand, lines - shift);
-        const double score = RobustScore(frame_, accumulated_, shift,
-                                        lines - shift - candidateBand, lines - shift, 1, 1);
-        if (score < bestBand - 0.02) {
-          bestBand = score;
-          best = shift;
-        }
-      }
-    }
-
-    // Confidence: the winner has to be both a genuinely good match and clearly
-    // better than any *other* offset.  Skipping near neighbours keeps a wide
-    // minimum (sub-pixel text rendering) from being mistaken for ambiguity.
-    // The margin is measured on the raw scores: the motion model may break a
-    // tie, but it must not fake certainty the pixels do not support.
-    double runnerUp = 255.0;
-    for (size_t index = 0; index < shortlist.size(); ++index) {
-      if (std::abs(shortlist[index] - best) <= 2) continue;
-      runnerUp = std::min(runnerUp, raw[index]);
-    }
-    result.shift = best;
-    result.residual = RobustScore(frame_, accumulated_, best, 0, lines - best, 2, 2);
-    result.margin = std::clamp((runnerUp - result.residual) / kMarginScale, 0.0, 1.0);
-    const bool sharp = result.residual <= kResidualPerfect;
-    const bool overlapUsable = (lines - best) >= kMinConfidentOverlap || sharp;
-    result.confident = result.residual <= kResidualAccept && overlapUsable &&
-                       (sharp || result.margin >= kMinMargin);
-
-    // Fallback -- the content genuinely cannot decide (a list of identical
-    // rows).  Trust the rhythm instead of duplicating a chunk: pick the
-    // previous step size when it scores just as well.
-    if (!result.confident && prior_ >= minShift && prior_ <= maxShift) {
-      const double priorScore =
-          RobustScore(frame_, accumulated_, prior_, 0, lines - prior_, 2, 2);
-      const bool priorOverlapUsable =
-          (lines - prior_) >= kMinConfidentOverlap || priorScore <= kResidualPerfect;
-      if (priorScore <= kResidualAccept && priorScore <= result.residual + 1.0 &&
-          priorOverlapUsable) {
-        result.shift = prior_;
-        result.residual = priorScore;
-        result.confident = true;
-      }
-    }
+  if (changed < 12) {
+    result.identical = true;
+    result.residual = 0;
     return result;
   }
-
- private:
-  double ProfileScore(int shift) const {
-    const int overlap = frame_.lineCount - shift;
-    const int profileLines = static_cast<int>(accumulatedProfile_.mean.size());
-    if (overlap <= 0 || overlap > profileLines) return 255.0;
-    const int base = profileLines - overlap;
-    double weighted = 0.0;
-    double weight = 0.0;
-    for (int index = 0; index < overlap; ++index) {
-      const double edgeA = accumulatedProfile_.edge[static_cast<size_t>(base + index)];
-      const double edgeF = frameProfile_.edge[static_cast<size_t>(index)];
-      // Detailed lines carry the alignment signal, flat ones carry none.
-      const double w = 1.0 + (edgeA + edgeF) * 0.05;
-      weighted += w * (std::abs(edgeA - edgeF) +
-                       0.5 * std::abs(accumulatedProfile_.mean[static_cast<size_t>(base + index)] -
-                                      frameProfile_.mean[static_cast<size_t>(index)]));
-      weight += w;
+  std::vector<Candidate> candidates;
+  const int minimumVotes = std::max(3, anchors / 20);
+  for (int offset = -limit; offset <= limit; ++offset) {
+    const int count = votes[static_cast<size_t>(limit + offset)];
+    if (count >= minimumVotes) candidates.push_back({offset, count});
+  }
+  if (candidates.empty()) return result;
+  const auto moreVotes = [](const Candidate& a, const Candidate& b) {
+    return a.votes > b.votes;
+  };
+  const size_t shortlist = std::min<size_t>(12, candidates.size());
+  std::partial_sort(candidates.begin(), candidates.begin() + shortlist, candidates.end(), moreVotes);
+  candidates.resize(shortlist);
+  if (prior > 0 && prior <= limit && votes[limit + prior] >= minimumVotes &&
+      std::none_of(candidates.begin(), candidates.end(), [prior](auto c) { return c.shift == prior; }))
+    candidates.push_back({prior, votes[limit + prior]});
+  for (auto& candidate : candidates) Verify(candidate, old, frame);
+  // Reject subset matches: a few exact rows at the far edge must not beat
+  // a full overlap with a minor repaint. Prefer the wider consensus.
+  int mostSupport = 0;
+  for (const auto& c : candidates)
+    if (c.error <= 8) mostSupport = std::max(mostSupport, c.support);
+  if (!mostSupport) return result;
+  const auto score = [mostSupport](const Candidate& c) {
+    if (c.support * 3 < mostSupport || c.error > 8) return 255.0;
+    return c.error + 1.5 * (1.0 - static_cast<double>(c.support) / mostSupport);
+  };
+  std::sort(candidates.begin(), candidates.end(), [&](const Candidate& a, const Candidate& b) {
+    return score(a) < score(b);
+  });
+  const Candidate& best = candidates.front();
+  const Candidate* chosen = &best;
+  double runner = 255;
+  bool ambiguous = false;
+  for (const auto& c : candidates) {
+    if (c.shift == best.shift || c.error > 8) continue;
+    // Identical periodic rows remain ambiguous even when one offset has
+    // more overlap. Only a previously measured step may resolve that tie.
+    const bool periodic = c.error < .15 && best.error < .15;
+    if (periodic || score(c) - score(best) < .25) {
+      ambiguous = true;
+      if (c.shift == prior) chosen = &c;
     }
-    return weight > 0.0 ? weighted / weight : 255.0;
+    runner = std::min(runner, score(c));
   }
+  result.shift = chosen->shift;
+  result.residual = chosen->error;
+  result.margin = ambiguous ? 0 : std::clamp((runner - score(best)) / 3.0, 0.0, 1.0);
+  result.confident = result.shift > 0 && (!ambiguous || result.shift == prior);
+  return result;
+}
 
-  double PriorPenalty(int shift, int lines) const {
-    if (prior_ <= 0) return 0.0;
-    const double span = std::max(1.0, lines * 0.5);
-    return kPriorPenalty * std::min(1.0, std::abs(shift - prior_) / span);
-  }
+bool Valid(const CroppedImage& image) {
+  return image.width > 0 && image.height > 0 && image.stride > 0 &&
+         image.stride / 4 >= image.width &&
+         image.bgra.size() >= static_cast<size_t>(image.stride) * image.height;
+}
 
-  LineView frame_;
-  LineView accumulated_;
-  int prior_ = 0;
-  LineProfile frameProfile_;
-  LineProfile accumulatedProfile_;
+LineView View(const CroppedImage& image, ScrollDirection direction) {
+  if (direction == ScrollDirection::Right)
+    return {image.bgra.data(), 4, image.stride, image.width, image.height};
+  if (direction == ScrollDirection::Up)
+    return {image.bgra.data() + static_cast<size_t>(image.height - 1) * image.stride,
+            -image.stride, 4, image.height, image.width};
+  return {image.bgra.data(), image.stride, 4, image.height, image.width};
+}
+
+// A side panel that never scrolls has no second view of the page underneath.
+// Keep its controls once and extend a quiet background line between them.
+// Limit this to contiguous stationary strips touching the viewport sides.
+struct PinnedStrip {
+  int begin, end, cut;
 };
+
+std::vector<PinnedStrip> PinnedStrips(const LineView& old, const LineView& frame) {
+  const int width = frame.elemCount, height = frame.lineCount;
+  const auto stationary = [&](int x) {
+    for (int y = 0; y < height; ++y)
+      if (Moving(old, frame, y, x)) return false;
+    return true;
+  };
+  int left = 0, right = width;
+  while (left < width && stationary(left)) ++left;
+  while (right > left && stationary(right - 1)) --right;
+  // A short scroll may leave the margin beside a sidebar motionless too.
+  // Require a continuous panel boundary before extending it. Otherwise a
+  // floating button straddling that margin would be cut in half and repeated.
+  const auto divider = [&](int x) {
+    if (x <= 0 || x >= width) return false;
+    int different = 0;
+    for (int y = 0; y < height; ++y)
+      if (Difference(At(frame, y, x - 1), At(frame, y, x)) > kStill) ++different;
+    return different * 3 >= height * 2;
+  };
+  while (left >= 4 && !divider(left)) --left;
+  while (right <= width - 4 && !divider(right)) ++right;
+  std::vector<PinnedStrip> strips;
+  for (auto strip : {PinnedStrip{0, left, 0}, PinnedStrip{right, width, 0}}) {
+    if (strip.end - strip.begin < 4) continue;
+    // Favour a flat patch near the middle, away from toolbars and footers.
+    int best = 1000000;
+    for (int y = height / 4; y < height * 3 / 4; ++y) {
+      int cost = std::abs(2 * y - height);
+      for (int x = strip.begin; x < strip.end; x += 2) {
+        const auto* p = At(frame, y, x);
+        cost += Difference(p, At(frame, y - 1, x)) + Difference(p, At(frame, y + 1, x));
+        if (x > strip.begin) cost += Difference(p, At(frame, y, x - 1));
+      }
+      if (cost < best) { best = cost; strip.cut = y; }
+    }
+    strips.push_back(strip);
+  }
+  return strips;
+}
+
+// Whitespace and an opaque floating button can both be perfectly static.
+// In that case compare each observed colour with the surrounding page along
+// the scroll axis. Repeated page background is a better source than a
+// localized control. This only chooses between captured pixels.
+bool PreferIncoming(const LineView& old, const LineView& frame, int y, int x, int shift) {
+  const int prior = y + shift;
+  const bool movingHere = Moving(old, frame, y, x);
+  const bool movingBefore = Moving(old, frame, prior, x);
+  if (movingHere != movingBefore) return movingHere;
+  const bool nearerCenter = y >= (frame.lineCount - shift) / 2;
+  if (movingHere) return nearerCenter;
+  const auto* a = At(old, prior, x);
+  const auto* b = At(frame, y, x);
+  if (Difference(a, b) <= kStill) return nearerCenter;
+
+  int oldSupport = 0, newSupport = 0;
+  const int step = std::max(1, frame.lineCount / 24);
+  for (int row = step / 2; row < frame.lineCount; row += step) {
+    const auto* sample = At(frame, row, x);
+    oldSupport += Difference(a, sample) <= kStill;
+    newSupport += Difference(b, sample) <= kStill;
+  }
+  if (std::abs(newSupport - oldSupport) >= 6) return newSupport > oldSupport;
+  // Otherwise use the interior of each viewport: keep the original header
+  // and the latest footer, never interpolate between two text observations.
+  return nearerCenter;
+}
+
+void Grow(CroppedImage& image, ScrollDirection direction, int shift) {
+  const int oldStride = image.stride;
+  if (direction == ScrollDirection::Right) {
+    image.width += shift;
+    image.stride = image.width * 4;
+    image.bgra.resize(static_cast<size_t>(image.height) * image.stride);
+    for (int y = image.height - 1; y > 0; --y)
+      std::memmove(image.bgra.data() + static_cast<size_t>(y) * image.stride,
+                   image.bgra.data() + static_cast<size_t>(y) * oldStride, oldStride);
+  } else {
+    const size_t oldSize = static_cast<size_t>(image.height) * oldStride;
+    image.height += shift;
+    image.bgra.resize(static_cast<size_t>(image.height) * oldStride);
+    if (direction == ScrollDirection::Up)
+      std::memmove(image.bgra.data() + static_cast<size_t>(shift) * oldStride,
+                   image.bgra.data(), oldSize);
+  }
+}
+
+void Compose(CroppedImage& image, const LineView& old, const LineView& frame,
+             ScrollDirection direction, int shift) {
+  const auto strips = PinnedStrips(old, frame);
+  Grow(image, direction, shift);
+  const int lines = frame.lineCount, overlap = lines - shift;
+  const auto output = View(image, direction);
+  const int origin = output.lineCount - lines;
+  auto* base = image.bgra.data() + (direction == ScrollDirection::Up
+      ? static_cast<std::ptrdiff_t>(lines - 1) * image.stride : origin * output.lineStride);
+  const int first = !strips.empty() && strips.front().begin == 0 ? strips.front().end : 0;
+  const int last = !strips.empty() && strips.back().end == frame.elemCount ? strips.back().begin : frame.elemCount;
+  // A wheel step can be shorter than a fixed toolbar. Keep the first
+  // leading bar and the last trailing bar intact, including text on them.
+  const auto stationaryLine = [&](int y) {
+    int changed = 0;
+    const int tolerance = (last - first) / 100;
+    for (int x = first; x < last; ++x)
+      if (Moving(old, frame, y, x) && ++changed > tolerance) return false;
+    return true;
+  };
+  const int scan = std::min(lines / 4, overlap / 3);
+  int head = 0, tail = lines;
+  while (head < scan && stationaryLine(head)) ++head;
+  while (tail > lines - scan && stationaryLine(tail - 1)) --tail;
+  for (int y = head; y < lines; ++y) {
+    auto* row = base + y * output.lineStride;
+    if (y + shift >= tail && output.elemStride == 4) {
+      std::memcpy(row, At(frame, y, 0), static_cast<size_t>(frame.elemCount) * 4);
+      continue;
+    }
+    for (int x = first; x < last; ++x) {
+      auto* dst = row + x * output.elemStride;
+      const auto* src = At(frame, y, x);
+      if (y + shift < tail) {
+        const auto* before = At(old, y + shift, x);
+        if (std::memcmp(dst, src, 4) == 0) continue;
+        // Keep a previously recovered clean observation through subsequent
+        // frames where the same area is hidden behind the floating control.
+        if (std::memcmp(dst, before, 4) != 0) continue;
+        if (!PreferIncoming(old, frame, y, x, shift)) continue;
+      }
+      std::memcpy(dst, src, 4);
+    }
+  }
+  // Restore stationary panels independently of the moving-content seam.
+  for (const auto& strip : strips) {
+    for (int y = strip.cut - shift; y < lines; ++y) {
+      auto* row = base + y * output.lineStride;
+      for (int x = strip.begin; x < strip.end; ++x)
+        std::memcpy(row + x * output.elemStride, At(frame, std::max(y, strip.cut), x), 4);
+    }
+  }
+}
 
 }  // namespace
 
@@ -320,7 +359,7 @@ ScrollMatch MatchScrollDown(const uint8_t* accumulated, int accumulatedHeight,
   }
   const LineView frameView{frame, frameStride, 4, frameHeight, width};
   const LineView accumulatedView{accumulated, accumulatedStride, 4, accumulatedHeight, width};
-  return LineMatcher(frameView, accumulatedView, hint.priorShift).Run();
+  return MatchLines(frameView, accumulatedView, hint.priorShift);
 }
 
 ScrollMatch MatchScrollUp(const uint8_t* accumulated, int accumulatedHeight,
@@ -339,7 +378,7 @@ ScrollMatch MatchScrollUp(const uint8_t* accumulated, int accumulatedHeight,
   const LineView accumulatedView{
       accumulated + static_cast<std::ptrdiff_t>(accumulatedHeight - 1) * accumulatedStride,
       -static_cast<std::ptrdiff_t>(accumulatedStride), 4, accumulatedHeight, width};
-  return LineMatcher(frameView, accumulatedView, hint.priorShift).Run();
+  return MatchLines(frameView, accumulatedView, hint.priorShift);
 }
 
 ScrollMatch MatchScrollRight(const uint8_t* accumulated, int accumulatedWidth,
@@ -354,7 +393,27 @@ ScrollMatch MatchScrollRight(const uint8_t* accumulated, int accumulatedWidth,
   const LineView frameView{frame, 4, frameStride, frameWidth, frameHeight};
   const LineView accumulatedView{accumulated, 4, accumulatedStride, accumulatedWidth,
                                  frameHeight};
-  return LineMatcher(frameView, accumulatedView, hint.priorShift).Run();
+  return MatchLines(frameView, accumulatedView, hint.priorShift);
+}
+
+ScrollMatch StitchScrollFrame(CroppedImage& image, const CroppedImage& previous,
+                              const CroppedImage& frame, ScrollDirection direction,
+                              const ScrollHint& hint, int maxLines) {
+  if (!Valid(image) || !Valid(previous) || !Valid(frame) ||
+      &image == &previous || &image == &frame || image.stride != image.width * 4 ||
+      previous.width != frame.width || previous.height != frame.height) return {};
+  const auto old = View(previous, direction), next = View(frame, direction);
+  const auto output = View(image, direction);
+  if (output.elemCount != next.elemCount || output.lineCount < next.lineCount) return {};
+  ScrollMatch match = MatchLines(next, old, hint.priorShift);
+  if (!match.confident) return match;
+  if (maxLines < output.lineCount || match.shift > maxLines - output.lineCount) {
+    match.confident = false;
+    match.limitReached = true;
+    return match;
+  }
+  Compose(image, old, next, direction, match.shift);
+  return match;
 }
 
 bool FramesDiffer(const uint8_t* first, int firstStride, const uint8_t* second,
@@ -362,11 +421,28 @@ bool FramesDiffer(const uint8_t* first, int firstStride, const uint8_t* second,
   if (!first || !second || width <= 0 || height <= 0 || firstStride <= 0 || secondStride <= 0) {
     return false;
   }
-  const LineView a{first, firstStride, 4, height, width};
-  const LineView b{second, secondStride, 4, height, width};
-  // shift 0 compares line to line; sampling every fourth pixel keeps the
-  // settle probe off the capture's critical path.
-  return RobustScore(a, b, 0, 0, height, 4, 4) > threshold;
+  // Check both axes. A narrow scrolling article between wide static margins
+  // can still be moving even though the median column is perfectly still.
+  constexpr int bands = 12;
+  int activeColumns = 0;
+  for (int col = 0; col < bands; ++col) {
+    const int left = col * width / bands, right = (col + 1) * width / bands;
+    int activeRows = 0;
+    for (int row = 0; row < bands; ++row) {
+      const int top = row * height / bands, bottom = (row + 1) * height / bands;
+      int64_t total = 0, count = 0;
+      for (int y = top; y < bottom; y += 3) {
+        for (int x = left; x < right; x += 3) {
+          total += Difference(first + static_cast<size_t>(y) * firstStride + x * 4,
+                              second + static_cast<size_t>(y) * secondStride + x * 4);
+          count += 3;
+        }
+      }
+      if (total > threshold * count) ++activeRows;
+    }
+    if (activeRows >= 4 && ++activeColumns >= 2) return true;
+  }
+  return false;
 }
 
 CroppedImage CropStitchedPixels(const uint8_t* pixels, int width, int height, int stride,

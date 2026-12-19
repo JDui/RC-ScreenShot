@@ -2,7 +2,7 @@
   <img src="assets/rc-screenshot-logo.svg" width="98" height="98" alt="RC-ScreenShot">
   <h1>RC-ScreenShot</h1>
   <p>Windows 原生截图工具，支持单元选取、连续标注、连拍、滚动拼接和 Ultra HDR。</p>
-  <p><a href="https://github.com/JDui/RC-ScreenShot/releases/latest/download/RC-ScreenShot.exe"><strong>下载 Windows x64 便携版</strong></a> · <a href="https://github.com/JDui/RC-ScreenShot/releases/tag/v0.7.11">v0.7.11 更新记录</a></p>
+  <p><a href="https://github.com/JDui/RC-ScreenShot/releases/latest/download/RC-ScreenShot.exe"><strong>下载 Windows x64 便携版</strong></a> · <a href="https://github.com/JDui/RC-ScreenShot/releases/tag/v0.7.12">v0.7.12 更新记录</a></p>
 </div>
 
 ![在截图中用椭圆、箭头和文字标出热气球](assets/feature-editor.png)
@@ -93,7 +93,11 @@
 
 ### 滚动长截图
 
-单张截图框选后，点击复制按钮左侧的长截图图标，选择向上、向右或向下滚动。应用向选区中央所在的窗口发送滚轮事件，逐帧对齐拼接。按 `Enter` 结束采集，在预览中裁剪、标注或输出。
+单张截图框选后，点击复制按钮左侧的长截图图标，选择向上、向右或向下滚动。应用向选区中央所在的窗口发送滚轮事件，逐帧对齐拼接。按 `Enter` 后，程序会等当前滚动完成，再打开预览，供你裁剪、标注或输出。
+
+- **去重与遮挡处理**　程序根据相邻画面中移动的正文计算滚动距离。固定顶栏和底栏尽量只保留在首尾，悬浮按钮挡住的内容会优先从其他帧补回。若同一位置始终被挡住，截图无法还原下面的内容。
+- **未能对齐**　当连续几次都无法确定位置时，程序会停止自动滚动。按 `Enter` 可保留已经拼好的部分。遇到大量相同的列表项，可以扩大选区，让画面包含更多可区分的文字或图片。
+- **继续截图**　从预览返回方向栏，选择相同方向即可继续拼接。更换方向会从当前画面重新开始。
 
 ![长截图的向上、向右和向下滚动按钮](assets/feature-scroll.png)
 

@@ -1115,6 +1115,172 @@ std::vector<uint8_t> MakeColumns(int firstColumn, int columnCount, int height, i
   return buffer;
 }
 
+rc::CroppedImage ScrollRows(int firstRow, int width = 128, int height = 120,
+                            bool fixedChrome = false, bool floatingButton = false,
+                            int period = 0) {
+  rc::CroppedImage image{width, height, width * 4,
+                         MakeRows(firstRow, height, width, width * 4, period)};
+  if (fixedChrome) {
+    for (int y = 0; y < height; ++y) {
+      if (y >= 8 && y < height - 8) continue;
+      for (int x = 0; x < width; ++x) {
+        auto* p = image.bgra.data() + static_cast<size_t>(y * image.stride + x * 4);
+        p[0] = y < 8 ? 20 : 30; p[1] = y < 8 ? 60 : 70;
+        p[2] = static_cast<uint8_t>(x * 3); p[3] = 255;
+      }
+    }
+  }
+  if (floatingButton) {
+    for (int y = 45; y < 57; ++y) for (int x = 99; x < 115; ++x) {
+      auto* p = image.bgra.data() + static_cast<size_t>(y * image.stride + x * 4);
+      p[0] = 10; p[1] = 240; p[2] = 20; p[3] = 255;
+    }
+  }
+  return image;
+}
+
+rc::CroppedImage ScrollColumns(int firstColumn, int width = 96, int height = 80) {
+  return {width, height, width * 4, MakeColumns(firstColumn, width, height, width * 4)};
+}
+
+void CheckScrollPixels(const rc::CroppedImage& actual, const rc::CroppedImage& expected) {
+  CHECK(actual.width == expected.width);
+  CHECK(actual.height == expected.height);
+  if (actual.width != expected.width || actual.height != expected.height ||
+      actual.stride < actual.width * 4 || actual.bgra.size() <
+          static_cast<size_t>(actual.stride) * actual.height) return;
+  for (int y = 0; y < actual.height; ++y)
+    CHECK(std::equal(expected.bgra.begin() + static_cast<size_t>(y * expected.stride),
+                     expected.bgra.begin() + static_cast<size_t>(y * expected.stride + expected.width * 4),
+                     actual.bgra.begin() + static_cast<size_t>(y * actual.stride)));
+}
+
+void TestStitchScrollFrames() {
+  const rc::ScrollHint noHint;
+  // Three overlapping captures expose every pixel hidden by the fixed button
+  // in at least one other frame. Header and footer each appear exactly once.
+  const auto first = ScrollRows(0, 128, 120, true, true);
+  const auto second = ScrollRows(24, 128, 120, true, true);
+  const auto third = ScrollRows(48, 128, 120, true, true);
+  auto stitched = first;
+  CHECK(rc::StitchScrollFrame(stitched, first, second, rc::ScrollDirection::Down,
+                              noHint, 1000).confident);
+  CHECK(rc::StitchScrollFrame(stitched, second, third, rc::ScrollDirection::Down,
+                              noHint, 1000).confident);
+  auto expected = ScrollRows(0, 128, 168, false, false);
+  // The synthetic page scrolls only between its fixed top and bottom bars.
+  std::copy(first.bgra.begin(), first.bgra.begin() + 8 * first.stride, expected.bgra.begin());
+  std::copy(third.bgra.end() - 8 * third.stride, third.bgra.end(),
+            expected.bgra.end() - 8 * expected.stride);
+  CheckScrollPixels(stitched, expected);
+
+  const auto upOriginal = ScrollRows(48);
+  auto up = upOriginal;
+  const auto upNext = ScrollRows(24);
+  const auto upFirst = ScrollRows(0);
+  CHECK(rc::StitchScrollFrame(up, upOriginal, upNext, rc::ScrollDirection::Up,
+                              noHint, 1000).confident);
+  CHECK(rc::StitchScrollFrame(up, upNext, upFirst, rc::ScrollDirection::Up,
+                              noHint, 1000).confident);
+  CheckScrollPixels(up, ScrollRows(0, 128, 168));
+
+  const auto rightOriginal = ScrollColumns(0);
+  auto right = rightOriginal;
+  const auto rightNext = ScrollColumns(24);
+  const auto rightLast = ScrollColumns(48);
+  CHECK(rc::StitchScrollFrame(right, rightOriginal, rightNext, rc::ScrollDirection::Right,
+                              noHint, 1000).confident);
+  CHECK(rc::StitchScrollFrame(right, rightNext, rightLast, rc::ScrollDirection::Right,
+                              noHint, 1000).confident);
+  CheckScrollPixels(right, ScrollColumns(0, 144));
+}
+
+void TestStitchScrollRejectsUncertainFrames() {
+  const auto first = ScrollRows(0);
+  auto image = first;
+  const auto reject = [&](const rc::CroppedImage& frame, rc::ScrollDirection direction) {
+    const auto before = image;
+    CHECK(!rc::StitchScrollFrame(image, first, frame, direction, {}, 1000).confident);
+    CheckScrollPixels(image, before);
+  };
+  reject(first, rc::ScrollDirection::Down);
+  auto animation = first;
+  for (int y = 42; y < 48; ++y) for (int x = 5; x < 15; ++x)
+    animation.bgra[static_cast<size_t>(y * animation.stride + x * 4)] ^= 0x40;
+  reject(animation, rc::ScrollDirection::Down);
+  reject(ScrollRows(-24), rc::ScrollDirection::Down);
+  reject(ScrollRows(200), rc::ScrollDirection::Down);
+  const auto repeatedOriginal = ScrollRows(0, 128, 120, false, false, 20);
+  auto repeated = repeatedOriginal;
+  const auto repeatedNext = ScrollRows(30, 128, 120, false, false, 20);
+  CHECK(!rc::StitchScrollFrame(repeated, repeatedOriginal, repeatedNext,
+                               rc::ScrollDirection::Down, {}, 1000).confident);
+  CheckScrollPixels(repeated, ScrollRows(0, 128, 120, false, false, 20));
+}
+
+rc::CroppedImage SparsePage(int firstRow, bool animate = false, bool floating = false) {
+  constexpr int width = 192, height = 120;
+  rc::CroppedImage frame{width, height, width * 4,
+                         std::vector<uint8_t>(static_cast<size_t>(width * height * 4), 255)};
+  for (int y = 0; y < height; ++y) {
+    const int documentY = firstRow + y;
+    for (int x = 0; x < width; ++x) {
+      auto* p = frame.bgra.data() + static_cast<size_t>(y * frame.stride + x * 4);
+      if (x >= 64) {
+        p[0] = 216; p[1] = 220; p[2] = 225;
+      } else if (documentY % 11 < 2 && x >= 5 && x < 40 + documentY % 17) {
+        p[0] = static_cast<uint8_t>(35 + documentY % 37);
+        p[1] = static_cast<uint8_t>(45 + documentY % 23);
+        p[2] = static_cast<uint8_t>(55 + documentY % 31);
+      }
+    }
+  }
+  if (animate) for (int y = 20; y < 26; ++y) for (int x = 65; x < 75; ++x)
+    frame.bgra[static_cast<size_t>(y * frame.stride + x * 4)] = 90;
+  // A fixed control within the scrolling text column sometimes covers a text
+  // stroke and sometimes white space. Adjacent frames reveal those pixels.
+  if (floating) for (int y = 54; y < 70; ++y) for (int x = 42; x < 58; ++x) {
+    auto* p = frame.bgra.data() + static_cast<size_t>(y * frame.stride + x * 4);
+    p[0] = 35; p[1] = 115; p[2] = 220;
+  }
+  return frame;
+}
+
+void TestStitchSparsePageAndSmallFinalStep() {
+  const auto first = SparsePage(0, false, true);
+  const auto second = SparsePage(24, true, true);
+  const auto third = SparsePage(36, false, true);
+  const auto fourth = SparsePage(44, false, true);
+  auto stitched = first;
+  CHECK(rc::StitchScrollFrame(stitched, first, second, rc::ScrollDirection::Down,
+                              {}, 1000).confident);
+  CHECK(rc::StitchScrollFrame(stitched, second, third, rc::ScrollDirection::Down,
+                              rc::ScrollHint{24}, 1000).confident);
+  CHECK(rc::StitchScrollFrame(stitched, third, fourth, rc::ScrollDirection::Down,
+                              rc::ScrollHint{12}, 1000).confident);
+  CHECK(stitched.width == 192 && stitched.height == 164);
+  if (stitched.width != 192 || stitched.height != 164) return;
+  const auto expected = SparsePage(0);
+  const auto expectedTail = SparsePage(120);
+  for (int y = 0; y < stitched.height; ++y) {
+    const auto& line = y < 120 ? expected : expectedTail;
+    const int sourceY = y < 120 ? y : y - 120;
+    // Check all pixels in the moving text column, including blank rows.
+    const auto expectedRow = line.bgra.begin() + static_cast<size_t>(sourceY * line.stride);
+    const auto actualRow = stitched.bgra.begin() + static_cast<size_t>(y * stitched.stride);
+    const auto mismatch = std::mismatch(expectedRow, expectedRow + 64 * 4, actualRow);
+    if (mismatch.first != expectedRow + 64 * 4) {
+      const int x = static_cast<int>((mismatch.first - expectedRow) / 4);
+      std::cerr << "SparsePage mismatch at (" << x << ',' << y << ") BGRA actual=";
+      for (int c = 0; c < 4; ++c) std::cerr << ' ' << int(actualRow[x * 4 + c]);
+      std::cerr << " expected=";
+      for (int c = 0; c < 4; ++c) std::cerr << ' ' << int(expectedRow[x * 4 + c]);
+      std::cerr << '\n';
+    }
+    CHECK(mismatch.first == expectedRow + 64 * 4);
+  }
+}
+
 void TestScrollMatchDown() {
   constexpr int kWidth = 48;
   constexpr int kStride = kWidth * 4;
@@ -1342,6 +1508,9 @@ int wmain() {
   TestScrollMatchFixedPanel();
   TestScrollSettleProbe();
   TestScrollCrop();
+  TestStitchScrollFrames();
+  TestStitchScrollRejectsUncertainFrames();
+  TestStitchSparsePageAndSmallFinalStep();
   if (failures) std::cerr << failures << " test(s) failed\n";
   else std::cout << "All RC-ScreenShot core tests passed\n";
   return failures ? 1 : 0;

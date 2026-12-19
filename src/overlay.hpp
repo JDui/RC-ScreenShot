@@ -2,6 +2,7 @@
 
 #include "capture.hpp"
 #include "editor.hpp"
+#include "stitch.hpp"
 #include "annotation.hpp"
 #include "uia_detector.hpp"
 #include "unit_detector.hpp"
@@ -13,19 +14,10 @@ namespace rc {
 
 enum class CaptureCompletion { Cancel, Copy, Save };
 enum class SelectionMode { Normal, Window, Unit };
-// Direction of a scrolling long capture.  The wheel is sent in the matching
-// direction and the stitched image grows at the matching edge.
-enum class ScrollDirection { Up, Right, Down };
-
 // Stitched pixels of a scrolling long screenshot.  When present in an
 // OverlayResult, `selection` covers the whole image and the exporter renders
 // against this buffer instead of the frozen desktop snapshot.
-struct LongCaptureImage {
-  int width = 0;
-  int height = 0;
-  int stride = 0;
-  std::vector<uint8_t> bgra;
-};
+using LongCaptureImage = CroppedImage;
 
 struct OverlayResult {
   CaptureCompletion completion = CaptureCompletion::Cancel;
@@ -164,21 +156,19 @@ class CaptureOverlay {
   bool HitLongCancel(POINT point) const;
   void BeginScrollCapture(ScrollDirection direction);
   void ScrollTick();
-  void ScrollCaptureStep();
-  // True when the captured region is still changing: the page is mid-animation
-  // and the frame is a blend of two scroll positions.
-  bool ScrollPageStillMoving(const DesktopSnapshot& frame);
-  void AppendScrollRows(const uint8_t* rows, int count, int sourceStride);
-  void PrependScrollRows(const uint8_t* rows, int count, int sourceStride);
-  void AppendScrollColumns(const uint8_t* frame, int frameStride, int fromColumn, int count);
+  enum class ScrollStop { None, Stationary, Alignment, Limit, CaptureFailed };
+  void StopScrolling(ScrollStop reason);
+  const wchar_t* ScrollStatus() const;
+  void RefreshScrollPreview(int dirtyFrom = 0);
   ComPtr<ID2D1Bitmap> EnsureScrollPreviewBitmap(int width, int height);
   void UpdateScrollPreviewTail(int appendedFrom);
   void UpdateScrollPreviewHead();
   void UpdateScrollPreviewFull();
   HWND FindScrollTarget(POINT point) const;
-  void ApplyScrollCaptureRegion();
+  bool ApplyScrollCaptureRegion();
   void ResetScrollCaptureRegion();
-  void SendScrollWheel();
+  bool SendScrollWheel();
+  void CommitScrollCapture();
   void FinishScrollCapture();
   void CancelScrollCapture();
   // Stitched review shares the editor toolbar, replacing long capture with crop.
@@ -526,18 +516,19 @@ class CaptureOverlay {
   // Long (scrolling) capture state.
   bool longCaptureMode_ = false;   // toolbar flipped to the long-capture bar
   bool scrollCapturing_ = false;   // auto-scroll running, live preview active
-  bool scrollEnded_ = false;       // page bottom / size cap reached
-  int scrollStuckCount_ = 0;
+  ScrollStop scrollStop_ = ScrollStop::None;
   ScrollDirection scrollDirection_ = ScrollDirection::Down;
-  int scrollWidth_ = 0;            // stitched image width (grows rightward)
-  int scrollHeight_ = 0;           // stitched image height (grows downward)
-  int scrollStride_ = 0;
-  int scrollMaxRows_ = 0;          // growth cap along the stitching axis
   RECT scrollRegion_{};            // virtual desktop coordinates
-  std::vector<uint8_t> scrollPixels_;
-  int scrollLastShift_ = 0;        // rows/columns added by the previous step
-  int scrollSettleWaits_ = 0;      // steps skipped waiting for the page to rest
-  bool scrollSettleDisabled_ = false;  // page never rests (video, ads): stop waiting
+  HWND scrollTarget_ = nullptr;
+  CroppedImage scrollImage_;       // clean output; never used for motion estimation
+  CroppedImage scrollPrevious_;    // last accepted unmodified viewport
+  CroppedImage scrollProbe_;       // pending viewport, awaiting another timer tick
+  int scrollMaxRows_ = 0;
+  int scrollLastShift_ = 0;
+  int scrollStuckCount_ = 0;
+  int scrollSettleWaits_ = 0;
+  bool scrollFirstStep_ = false;
+  bool scrollFinishPending_ = false;
   ComPtr<ID2D1Bitmap> scrollPreviewBitmap_;
   int scrollPreviewWidth_ = 0;     // texture size in pixels
   int scrollPreviewHeight_ = 0;
@@ -562,7 +553,7 @@ class CaptureOverlay {
   RectF longCrop_{};                  // crop rectangle in image coordinates
   RectF longCropBefore_{};            // pre-drag snapshot for ESC revert
   // A non-empty longCropApplied_ means a crop has been committed: the
-  // surviving pixels are still kept in scrollPixels_/longCaptureResult_ but
+  // surviving pixels are still kept in scrollImage_/longCaptureResult_ but
   // the regions outside the crop are grayed out instead of discarded, so the
   // user can re-enter Crop and pick a different rectangle to bring the lost
   // strips back.

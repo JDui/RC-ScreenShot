@@ -5,6 +5,8 @@
 
 namespace rc {
 
+enum class ScrollDirection { Up, Right, Down };
+
 // Tightly packed BGRA sub-rectangle cut out of a stitched long screenshot.
 struct CroppedImage {
   int width = 0;
@@ -13,21 +15,8 @@ struct CroppedImage {
   std::vector<uint8_t> bgra;
 };
 
-// ---------------------------------------------------------------------------
-// Content-based scroll alignment.
-//
-// A scrolling long screenshot appends one captured viewport at a time, and the
-// only thing standing between a clean panorama and a page full of ghosts is
-// knowing exactly how far the content moved between two grabs.  The matcher
-// below answers that from the pixels themselves -- it never trusts the wheel
-// delta, the timer or any assumption about the application being captured.
-//
-// Everything is expressed as "shift": the number of rows (vertical captures)
-// or columns (rightward captures) of *new* content the scroll revealed.  The
-// complementary "overlap" is frameLines - shift, i.e. how much of the new
-// frame repeats the edge of the stitched buffer.
-// ---------------------------------------------------------------------------
-
+// Positive shift is the number of new lines along the requested direction.
+// Keep a clean output separate from the unmodified viewport used for matching.
 struct ScrollMatch {
   // Rows/columns of new content revealed by the scroll.  Only meaningful when
   // `confident` is true.
@@ -35,26 +24,19 @@ struct ScrollMatch {
   // Robust mean per-channel absolute difference at `shift`, 0-255.  Low means
   // the overlapping pixels really are the same pixels.
   double residual = 255.0;
-  // How much better `shift` is than the best alternative that is not its
-  // immediate neighbour, 0-1, measured in per-channel difference units.  Zero
-  // means another offset matches just as well (a repeating list, a flat
-  // wallpaper) and the answer rests on the motion model alone; one means the
-  // runner-up is decisively worse.
+  // Separation from alternative offsets, normalized to 0..1. A periodic
+  // match resolved by the last measured step still has zero margin.
   double margin = 0.0;
   // True when the match is unambiguous enough to stitch.
   bool confident = false;
-  // True when the viewport still shows exactly the pixels already at the edge
-  // of the stitched buffer: the page did not move at all, so there is nothing
-  // to append (bottom of the page, or the wheel never landed).
+  // No significant movement was observed in the viewport.
   bool identical = false;
+  bool limitReached = false;  // verified step would exceed the output budget
 };
 
 // Optional prior knowledge handed to the matcher.
 struct ScrollHint {
-  // Shift accepted on the previous step, or 0 when unknown (first step, or the
-  // previous step failed).  Scrolling is usually a steady rhythm, so this is
-  // used as a soft tie-breaker -- the only reliable witness on pages whose
-  // rows repeat (feeds, chat lists, product grids).
+  // May resolve an exact tie on periodic content, never substitute for overlap.
   int priorShift = 0;
 };
 
@@ -76,15 +58,13 @@ ScrollMatch MatchScrollRight(const uint8_t* accumulated, int accumulatedWidth,
                              int accumulatedStride, const uint8_t* frame, int frameWidth,
                              int frameStride, int frameHeight, const ScrollHint& hint);
 
-// Robust "did anything actually change between two grabs of the same region?"
-// probe.  A frame taken while the page is still animating is a blend of two
-// scroll positions and stitches into a ghost, so the capture waits for the
-// region to hold still before aligning it.  Scoring runs per vertical segment
-// and takes the median, so one animated element (a video, an ad, a blinking
-// caret) cannot hold the capture hostage forever.
-//
-// Both buffers must have the same width and height.  Returns true when the
-// median segment difference exceeds `threshold` (0-255 per channel).
+// Commit one verified step, including repairs to previously occluded pixels.
+// On failure image is unchanged. Keep previous until a frame is accepted.
+ScrollMatch StitchScrollFrame(CroppedImage& image, const CroppedImage& previous,
+                              const CroppedImage& frame, ScrollDirection direction,
+                              const ScrollHint& hint, int maxLines);
+
+// Compare distributed screen regions while ignoring small local animations.
 bool FramesDiffer(const uint8_t* first, int firstStride, const uint8_t* second,
                   int secondStride, int width, int height, double threshold = 1.5);
 
