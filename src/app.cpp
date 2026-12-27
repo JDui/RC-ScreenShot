@@ -39,6 +39,7 @@ constexpr int IDC_TOGGLE_AUTOSAVE = 2101;
 constexpr int IDC_TOGGLE_AUTOSTART = 2102;
 constexpr int IDC_TOGGLE_SILENT = 2103;
 constexpr int IDC_TOGGLE_FRAME = 2105;
+constexpr int IDC_TOGGLE_QUICK_CANCEL = 2108;
 constexpr int IDC_ACTION_COPY = 2106;
 constexpr int IDC_ACTION_SAVE = 2107;
 constexpr int IDC_BURST_COUNT_MINUS = 2020;
@@ -81,7 +82,7 @@ void DrawPanelButton(HDC dc, const RECT& rect, COLORREF fill, COLORREF border, i
 
 bool IsToggleId(int id) {
   return id == IDC_TOGGLE_AUTOSAVE || id == IDC_TOGGLE_AUTOSTART || id == IDC_TOGGLE_SILENT ||
-         id == IDC_TOGGLE_FRAME;
+         id == IDC_TOGGLE_FRAME || id == IDC_TOGGLE_QUICK_CANCEL;
 }
 
 bool IsHotkeyId(int id) { return id == IDC_HOTKEY_PRIMARY || id == IDC_HOTKEY_SECONDARY; }
@@ -145,6 +146,7 @@ bool ToggleValue(const AppConfig& config, int id) {
     case IDC_TOGGLE_AUTOSTART: return config.launchAtLogin;
     case IDC_TOGGLE_SILENT: return config.silentAtLogin;
     case IDC_TOGGLE_FRAME: return config.frameEnabled;
+    case IDC_TOGGLE_QUICK_CANCEL: return config.quickCancel;
   }
   return false;
 }
@@ -155,6 +157,7 @@ void SetToggleValue(AppConfig& config, int id, bool value) {
     case IDC_TOGGLE_AUTOSTART: config.launchAtLogin = value; break;
     case IDC_TOGGLE_SILENT: config.silentAtLogin = value; break;
     case IDC_TOGGLE_FRAME: config.frameEnabled = value; break;
+    case IDC_TOGGLE_QUICK_CANCEL: config.quickCancel = value; break;
   }
 }
 
@@ -295,7 +298,7 @@ LRESULT Application::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case kCommandAutoStart:
           config_.launchAtLogin = !config_.launchAtLogin; UpdateAutoStart(); SaveConfig(); break;
         case kCommandAbout: {
-          std::wstring text = L"RC-ScreenShot 0.7.12\r\n\r\n原生 C++20 / DXGI / Direct2D 截图工具\r\n\r\n";
+          std::wstring text = L"RC-ScreenShot 0.7.13\r\n\r\n原生 C++20 / DXGI / Direct2D 截图工具\r\n\r\n";
           HRSRC resource = FindResourceW(instance_, MAKEINTRESOURCEW(101), RT_RCDATA);
           if (resource) {
             HGLOBAL loaded = LoadResource(instance_, resource);
@@ -609,10 +612,13 @@ void Application::ShowSettings() {
     HWND control = button(name, 670, y + 5, 42, 22, id);
     setFont(control, settingsSmallFont_);
   };
-  toggle(L"复制时同时保存文件", 268, IDC_TOGGLE_AUTOSAVE);
-  toggle(L"截图外框", 315, IDC_TOGGLE_FRAME);
-  toggle(L"开机自启动", 370, IDC_TOGGLE_AUTOSTART);
-  toggle(L"自启动时静默运行", 417, IDC_TOGGLE_SILENT);
+  toggle(L"复制时同时保存文件", 263, IDC_TOGGLE_AUTOSAVE);
+  toggle(L"截图外框", 300, IDC_TOGGLE_FRAME);
+  label(L"快速取消", 452, 337, 76, 32);
+  label(L"框选前点右键", 532, 337, 126, 32, settingsHintFont_);
+  button(L"快速取消", 670, 342, 42, 22, IDC_TOGGLE_QUICK_CANCEL);
+  toggle(L"开机自启动", 381, IDC_TOGGLE_AUTOSTART);
+  toggle(L"自启动时静默运行", 418, IDC_TOGGLE_SILENT);
 
   label(L"单独绑定符号键后，输入该符号也会触发截图。", 20, 480, 422, 34, settingsHintFont_);
   button(L"取消", 550, 480, 78, 34, IDC_CANCEL_SETTINGS);
@@ -667,7 +673,7 @@ LRESULT Application::HandleSettingsMessage(HWND hwnd, UINT message, WPARAM wPara
     }
     SetDCPenColor(dc, kCardBorder);
     line(36, 384, 404, 384);
-    line(452, 358, 712, 358);
+    line(452, 375, 712, 375);
     RestoreDC(dc, saved);
     for (int id : {IDC_BURST_COUNT, IDC_BURST_INTERVAL, IDC_OUTPUT}) {
       const bool focused = GetFocus() == GetDlgItem(hwnd, id);
@@ -1037,6 +1043,7 @@ void Application::PopulateSettings(HWND hwnd) {
   CheckDlgButton(hwnd, IDC_TOGGLE_AUTOSTART, config_.launchAtLogin ? BST_CHECKED : BST_UNCHECKED);
   CheckDlgButton(hwnd, IDC_TOGGLE_SILENT, config_.silentAtLogin ? BST_CHECKED : BST_UNCHECKED);
   CheckDlgButton(hwnd, IDC_TOGGLE_FRAME, config_.frameEnabled ? BST_CHECKED : BST_UNCHECKED);
+  CheckDlgButton(hwnd, IDC_TOGGLE_QUICK_CANCEL, config_.quickCancel ? BST_CHECKED : BST_UNCHECKED);
 }
 
 bool Application::ReadSettings(HWND hwnd) {

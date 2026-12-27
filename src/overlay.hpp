@@ -3,12 +3,14 @@
 #include "capture.hpp"
 #include "editor.hpp"
 #include "stitch.hpp"
+#include "subtitle.hpp"
 #include "annotation.hpp"
 #include "uia_detector.hpp"
 #include "unit_detector.hpp"
 
 #include <d2d1.h>
 #include <dwrite.h>
+#include <future>
 
 namespace rc {
 
@@ -104,10 +106,13 @@ class CaptureOverlay {
   void Complete(CaptureCompletion completion);
   void Cancel();
   void DrawDocument();
+  bool RangeDragging() const;
+  void DrawLiveMosaic(const MosaicCommand& mosaic);
+  void DrawMosaicSample(PointF center);
   bool DrawMosaicLayer(std::span<const EditCommand> commands);
   enum class SelectionAdjustment {
     None, Move, Left, Right, Top, Bottom, TopLeft, TopRight, BottomLeft, BottomRight,
-    StartPoint, EndPoint
+    StartPoint, EndPoint, BendPoint
   };
   SelectionAdjustment HitTestSelectionAdjustment(POINT point) const;
   SelectionAdjustment HitTestSelectionHandle(POINT point) const;
@@ -127,7 +132,7 @@ class CaptureOverlay {
   bool HitUtilityClose(POINT point) const;
   void UtilityBack();
   void DrawBarUtilityButtons(float alpha = 1.0f);
-  // Long (scrolling) capture: flat toolbar entry, the three-direction bar,
+  // Long capture: scroll directions, subtitle collection,
   // the capturing bar and the live preview panel beside the selection.
   void EnterLongCaptureMode();
   void ExitLongCaptureMode();
@@ -147,6 +152,15 @@ class CaptureOverlay {
   RECT ToolbarLongUpRect() const;
   RECT ToolbarLongRightRect() const;
   RECT ToolbarLongDownRect() const;
+  RECT ToolbarLongSubtitleRect() const;
+  RECT SubtitleStartRect(bool play) const;
+  void DrawSubtitleBand();
+  void SelectSubtitleBand();
+  void DragSubtitleBand(POINT point);
+  void BeginSubtitleCapture(bool play);
+  void SubtitleTick();
+  void EndSubtitleCapture();
+  void ShowCaptureControls();
   RECT ToolbarLongFinishRect() const;
   RECT ToolbarLongCancelRect() const;
   bool HitLongEntry(POINT point) const;
@@ -391,6 +405,9 @@ class CaptureOverlay {
   AnnotationLayer annotationLayer_;
   ComPtr<ID2D1Bitmap> desktopBitmap_;
   ComPtr<ID2D1Bitmap> mosaicPreviewBitmap_;
+  std::vector<uint8_t> mosaicPreviewPixels_;
+  ComPtr<ID2D1Bitmap> liveMosaicBitmap_;
+  D2D1_RECT_F liveMosaicRect_{};
   ComPtr<ID2D1Bitmap> toolbarBackdropBitmap_;
   uint64_t mosaicPreviewSignature_ = 0;
   RECT toolbarBackdropRect_{};
@@ -514,6 +531,17 @@ class CaptureOverlay {
   bool tooltipVisible_ = false;
 
   // Long (scrolling) capture state.
+  enum class BandDrag { None, Top, Bottom, Move, Draw };
+  bool subtitleSelecting_ = false;
+  BandDrag bandDrag_ = BandDrag::None;
+  int bandAnchor_ = 0;
+  int bandTop_ = 0, bandBottom_ = 0;  // Relative to the video selection.
+  int bandBeforeTop_ = 0, bandBeforeBottom_ = 0;
+  std::optional<bool> subtitleStartPressed_;
+  std::optional<SubtitleCollector> subtitles_;
+  std::future<CroppedImage> subtitleFrame_;
+  bool subtitleManual_ = false;
+  bool subtitleControlsInside_ = false;
   bool longCaptureMode_ = false;   // toolbar flipped to the long-capture bar
   bool scrollCapturing_ = false;   // auto-scroll running, live preview active
   ScrollStop scrollStop_ = ScrollStop::None;

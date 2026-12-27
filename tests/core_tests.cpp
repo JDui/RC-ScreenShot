@@ -4,6 +4,7 @@
 #include "annotation.hpp"
 #include "exporter.hpp"
 #include "stitch.hpp"
+#include "subtitle.hpp"
 #include "unit_detector.hpp"
 #include "uia_detector.hpp"
 
@@ -83,6 +84,7 @@ bool LoadBgra(const std::filesystem::path& path, std::vector<uint8_t>& pixels,
 void TestHotkeys() {
   const rc::AppConfig defaults;
   CHECK(defaults.hotkeys.size() == 2);
+  CHECK(!defaults.quickCancel);
   CHECK(rc::FormatHotkey(defaults.hotkeys[0]) == L"Ctrl+\\");
   CHECK(rc::FormatHotkey(defaults.hotkeys[1]) == L"Alt+\\");
   rc::HotkeySetting key;
@@ -122,6 +124,7 @@ void TestConfigRoundTrip() {
   config.jpegQuality = 87;
   config.outputDirectory = L"我的截图";
   config.autoSaveOnCopy = true;
+  config.quickCancel = true;
   config.frameEnabled = true;
   config.mosaicStyle = rc::MosaicStyle::Cover;
   config.mosaicFeather = 7.0f;
@@ -145,6 +148,7 @@ void TestConfigRoundTrip() {
   CHECK(loaded.jpegQuality == 87);
   CHECK(loaded.outputDirectory == L"我的截图");
   CHECK(loaded.autoSaveOnCopy);
+  CHECK(loaded.quickCancel);
   CHECK(loaded.frameEnabled);
   CHECK(loaded.mosaicStyle == rc::MosaicStyle::Cover);
   CHECK(loaded.mosaicFeather == 7.0f);
@@ -230,6 +234,12 @@ void TestPenPressureCurve() {
   CHECK(slow > medium);
   CHECK(medium > fast);
   CHECK(fast >= 0.5f);
+  CHECK(std::abs(slow - 1.35f) < 0.0001f);
+  CHECK(std::abs(rc::PenWidthScaleForSpeed(700.0f) -
+                 (1.35f - 0.8f * std::pow(0.5f, 1.5f))) < 0.0001f);
+  CHECK(std::abs(fast - 0.55f) < 0.0001f);
+  CHECK(rc::PenWidthScaleForSpeed(-100.0f) == slow);
+  CHECK(rc::PenWidthScaleForSpeed(2000.0f) == fast);
 
   rc::StrokeSetting style;
   style.width = 10.0f;
@@ -280,11 +290,252 @@ void TestAnnotationGeometry() {
   CHECK(rc::MakeArrowPath(shape).controlA.x == path.controlA.x);
   shape.arrow.curvature = 0;
   CHECK(rc::DistanceToSegment(rc::MakeArrowPath(shape).At(.25f), shape.start, shape.end) < .001f);
+  shape.arrow = {rc::ArrowKind::Curve, .8f};
+  rc::SetArrowBendHandle(shape, {62, 55});
+  const auto bent = rc::MakeArrowPath(shape);
+  CHECK(std::hypot(bent.bendHandle.x - 62, bent.bendHandle.y - 55) < .01f);
+  shape.arrow.kind = rc::ArrowKind::DashedCurve;
+  rc::SetArrowBendHandle(shape, {66, 42});
+  const auto dashed = rc::MakeArrowPath(shape);
+  CHECK(std::hypot(dashed.bendHandle.x - 66, dashed.bendHandle.y - 42) < .01f);
   rc::PenCommand pen{{{0, 0}, {4, 4}, {8, 0}}, {}, {}, 0};
   CHECK(rc::PenTrace(pen)[1].point.y == 4);
   pen.stabilization = 1;
   const auto points = rc::PenTrace(pen);
   CHECK(points.front().point.x == 0 && points.back().point.x == 8 && points[1].point.y < 4);
+}
+
+void TestMosaicPreviewPatch() {
+  constexpr int width = 55, height = 43, stride = width * 4 + 5;
+  std::vector<uint8_t> source(static_cast<size_t>(stride) * height, 0xA5);
+  for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+    uint8_t* p = source.data() + static_cast<size_t>(y * stride + x * 4);
+    p[0] = static_cast<uint8_t>((x * 7 + y * 3) % 256);
+    p[1] = static_cast<uint8_t>((x * 2 + y * 11) % 256);
+    p[2] = static_cast<uint8_t>((x * 13 + y) % 256);
+    p[3] = 255;
+  }
+  rc::MosaicCommand mosaic;
+  mosaic.brush = false;
+  mosaic.bounds = {13, 8, 41, 34};
+  mosaic.pixelSize = 9;
+  mosaic.noiseSeed = 1234;
+  for (rc::MosaicStyle style : {rc::MosaicStyle::Pixel, rc::MosaicStyle::Blur,
+                                rc::MosaicStyle::Cover}) {
+    mosaic.style = style;
+    mosaic.feather = style == rc::MosaicStyle::Cover ? 0.f : 6.f;
+    mosaic.blurRadius = 5.f;
+    const auto patch = rc::BuildMosaicPreview(source.data(), width, height, stride, mosaic);
+    auto full = source;
+    std::vector<rc::EditCommand> commands{mosaic};
+    rc::ApplyMosaics(full, width, height, stride, commands);
+    CHECK(patch.width > 0 && patch.height > 0);
+    CHECK(patch.left >= 0 && patch.top >= 0);
+    CHECK(patch.left + patch.width <= width && patch.top + patch.height <= height);
+    CHECK(patch.bgra.size() == static_cast<size_t>(patch.width) * patch.height * 4);
+    if (patch.width <= 0 || patch.height <= 0 || patch.left < 0 || patch.top < 0 ||
+        patch.left + patch.width > width || patch.top + patch.height > height ||
+        patch.bgra.size() != static_cast<size_t>(patch.width) * patch.height * 4) continue;
+    for (int y = 0; y < patch.height; ++y) {
+      const auto* local = patch.bgra.data() + static_cast<size_t>(y * patch.width) * 4;
+      const auto* expected = full.data() +
+          static_cast<size_t>((patch.top + y) * stride + patch.left * 4);
+      CHECK(std::equal(local, local + static_cast<size_t>(patch.width) * 4, expected));
+    }
+  }
+}
+
+rc::CroppedImage MakeSubtitleFrame(int phase, int caption) {
+  constexpr int width = 120, height = 60;
+  rc::CroppedImage frame;
+  frame.width = width; frame.height = height; frame.stride = width * 4;
+  frame.bgra.resize(static_cast<size_t>(frame.stride) * height);
+  for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+    const auto offset = static_cast<size_t>(y * frame.stride + x * 4);
+    const uint8_t shade = static_cast<uint8_t>(17 + (x * 3 + y * 5 + phase * 7) % 12);
+    frame.bgra[offset] = shade;
+    frame.bgra[offset + 1] = shade + 2;
+    frame.bgra[offset + 2] = shade + 3;
+    frame.bgra[offset + 3] = 255;
+  }
+  if (caption == 0) return frame;
+  const int left = caption == 1 ? 20 : 34;
+  const int stems = caption == 1 ? 6 : 4;
+  for (int stem = 0; stem < stems; ++stem) {
+    const int x0 = left + stem * 15;
+    const int thickness = 2 + stem % 3;
+    for (int y = 30; y < 39; ++y) for (int x = x0; x < x0 + thickness; ++x) {
+      const auto offset = static_cast<size_t>(y * frame.stride + x * 4);
+      frame.bgra[offset] = 236; frame.bgra[offset + 1] = 241;
+      frame.bgra[offset + 2] = 248;
+    }
+    for (int y = 39; y < 41; ++y) for (int x = x0; x < x0 + 8; ++x) {
+      const auto offset = static_cast<size_t>(y * frame.stride + x * 4);
+      frame.bgra[offset] = 236; frame.bgra[offset + 1] = 241;
+      frame.bgra[offset + 2] = 248;
+    }
+  }
+  return frame;
+}
+
+void TestSubtitleCollector() {
+  constexpr int top = 20, bottom = 48;
+  rc::SubtitleCollector collector(top, bottom);
+  rc::CroppedImage output;
+  const auto first = MakeSubtitleFrame(0, 1);
+  const auto stable = MakeSubtitleFrame(1, 1);
+  CHECK(collector.Push(first, output, 200) == rc::SubtitleUpdate::Pending);
+  CHECK(collector.Count() == 0);
+  CHECK(collector.Push(stable, output, 200) == rc::SubtitleUpdate::Added);
+  CHECK(collector.Count() == 1);
+  CHECK(output.width == first.width && output.height == bottom);
+  CHECK(output.stride == first.width * 4);
+  CHECK(output.bgra.size() == static_cast<size_t>(output.stride) * output.height);
+  if (output.bgra.size() == static_cast<size_t>(stable.stride) * bottom)
+    CHECK(std::equal(output.bgra.begin(), output.bgra.end(), stable.bgra.begin()));
+
+  CHECK(collector.Push(MakeSubtitleFrame(2, 1), output, 200) == rc::SubtitleUpdate::Pending);
+  CHECK(collector.Push(MakeSubtitleFrame(3, 0), output, 200) == rc::SubtitleUpdate::Pending);
+  CHECK(collector.Count() == 1 && output.height == bottom);
+  CHECK(collector.Push(MakeSubtitleFrame(4, 2), output, 200) == rc::SubtitleUpdate::Pending);
+  const auto next = MakeSubtitleFrame(5, 2);
+  CHECK(collector.Push(next, output, 200) == rc::SubtitleUpdate::Added);
+  CHECK(collector.Count() == 2);
+  CHECK(output.height == bottom + 1 + bottom - top);
+  CHECK(output.bgra.size() == static_cast<size_t>(output.stride) * output.height);
+  for (int y = top; y < bottom && output.stride == first.stride &&
+       output.height == bottom + 1 + bottom - top &&
+       output.bgra.size() == static_cast<size_t>(output.stride) * output.height; ++y) {
+    const auto* actual = output.bgra.data() + static_cast<size_t>(bottom + 1 + y - top) * output.stride;
+    const auto* expected = next.bgra.data() + static_cast<size_t>(y) * next.stride;
+    CHECK(std::equal(actual, actual + output.stride, expected));
+  }
+
+  rc::SubtitleCollector limited(top, bottom);
+  rc::CroppedImage shortOutput;
+  auto shortStable = stable;
+  shortStable.height = bottom;
+  shortStable.bgra.resize(static_cast<size_t>(shortStable.stride) * bottom);
+  CHECK(limited.Push(first, shortOutput, bottom) == rc::SubtitleUpdate::Pending);
+  CHECK(limited.Push(shortStable, shortOutput, bottom) == rc::SubtitleUpdate::Added);
+  CHECK(limited.Push(MakeSubtitleFrame(4, 2), shortOutput, bottom) == rc::SubtitleUpdate::Pending);
+  CHECK(limited.Push(next, shortOutput, bottom) == rc::SubtitleUpdate::Limit);
+  CHECK(limited.Count() == 1 && shortOutput.height == bottom);
+
+  rc::SubtitleCollector bandCollector(top, bottom);
+  rc::CroppedImage bandOutput;
+  CHECK(bandCollector.Push(first, bandOutput, 200) == rc::SubtitleUpdate::Pending);
+  CHECK(bandCollector.Push(stable, bandOutput, 200) == rc::SubtitleUpdate::Added);
+  const auto bandA = rc::CropStitchedPixels(MakeSubtitleFrame(4, 2).bgra.data(),
+      first.width, first.height, first.stride, 0, top, first.width, bottom);
+  const auto bandB = rc::CropStitchedPixels(next.bgra.data(),
+      next.width, next.height, next.stride, 0, top, next.width, bottom);
+  CHECK(bandCollector.Push(bandA, bandOutput, 200) == rc::SubtitleUpdate::Pending);
+  CHECK(bandCollector.Push(bandB, bandOutput, 200) == rc::SubtitleUpdate::Added);
+  CHECK(bandCollector.Count() == 2 && bandOutput.height == bottom + 1 + bottom - top);
+  if (bandOutput.stride == bandB.stride && bandOutput.height == bottom + 1 + bottom - top &&
+      bandOutput.bgra.size() == static_cast<size_t>(bandOutput.stride) * bandOutput.height) {
+    const auto* appended = bandOutput.bgra.data() + static_cast<size_t>(bottom + 1) * bandOutput.stride;
+    CHECK(std::equal(appended, appended + bandB.bgra.size(), bandB.bgra.begin()));
+  }
+
+  rc::SubtitleCollector manualCollector(top, bottom);
+  rc::CroppedImage manualOutput;
+  const auto blank = MakeSubtitleFrame(6, 0);
+  CHECK(manualCollector.Push(blank, manualOutput, 200, true) == rc::SubtitleUpdate::Added);
+  CHECK(manualCollector.Count() == 1 && manualOutput.height == bottom);
+  if (manualOutput.bgra.size() == static_cast<size_t>(blank.stride) * bottom)
+    CHECK(std::equal(manualOutput.bgra.begin(), manualOutput.bgra.end(), blank.bgra.begin()));
+}
+
+rc::CroppedImage MakeFontSubtitleFrame(int frameNumber, int scene, const wchar_t* caption) {
+  const int width = scene == 1 ? 1920 : 1280;
+  const int height = scene == 1 ? 1080 : 720;
+  const int top = scene == 1 ? 910 : 590;
+  rc::CroppedImage frame{width, height, width * 4};
+  frame.bgra.resize(static_cast<size_t>(frame.stride) * height);
+  const auto mix = [](uint32_t value) {
+    value ^= value >> 16; value *= 0x7feb352du; value ^= value >> 15;
+    value *= 0x846ca68bu; value ^= value >> 16; return value;
+  };
+  for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+    const int shift = scene == 2 ? frameNumber / 7 * 11 : frameNumber;
+    const uint32_t tile = scene == 0
+        ? mix(static_cast<uint32_t>(x / 4) * 43711u ^ static_cast<uint32_t>(y / 5) * 9176u)
+        : mix(static_cast<uint32_t>((x + shift * 17) / 12) * 7919u ^
+              static_cast<uint32_t>((y + shift * 11) / 12) * 104729u);
+    const uint32_t color = scene == 1
+        ? mix(tile ^ static_cast<uint32_t>((x + frameNumber * 29) / 4) * 31u ^
+              static_cast<uint32_t>((y + frameNumber * 19) / 4) * 131u) : tile;
+    auto* pixel = frame.bgra.data() + static_cast<size_t>(y * frame.stride + x * 4);
+    pixel[0] = scene == 0 ? ((tile & 1) ? 246 : 8) : static_cast<uint8_t>(color);
+    pixel[1] = scene == 0 ? pixel[0] : static_cast<uint8_t>(color >> 8);
+    pixel[2] = scene == 0 ? pixel[0] : static_cast<uint8_t>(color >> 16);
+    pixel[3] = 255;
+  }
+  if (!caption || !*caption) return frame;
+  HDC dc = CreateCompatibleDC(nullptr);
+  BITMAPINFO info{};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = width; info.bmiHeader.biHeight = -height;
+  info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32;
+  uint8_t* bits = nullptr;
+  HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS,
+                                     reinterpret_cast<void**>(&bits), nullptr, 0);
+  CHECK(dc && bitmap && bits);
+  if (!dc || !bitmap || !bits) {
+    if (bitmap) DeleteObject(bitmap);
+    if (dc) DeleteDC(dc);
+    return frame;
+  }
+  const HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+  std::copy(frame.bgra.begin(), frame.bgra.end(), bits);
+  HFONT font = CreateFontW(scene == 1 ? -57 : -40, 0, 0, 0, FW_BOLD,
+                           FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+  CHECK(font != nullptr);
+  if (font) {
+    const HGDIOBJ oldFont = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    const int length = lstrlenW(caption);
+    SIZE size{};
+    GetTextExtentPoint32W(dc, caption, length, &size);
+    const int px = (width - size.cx) / 2, py = top + 22;
+    SetTextColor(dc, RGB(4, 5, 8));
+    for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx)
+      if (dx * dx + dy * dy <= 5) TextOutW(dc, px + dx, py + dy, caption, length);
+    SetTextColor(dc, RGB(250, 251, 255));
+    TextOutW(dc, px, py, caption, length);
+    SelectObject(dc, oldFont);
+    DeleteObject(font);
+  }
+  std::copy(bits, bits + frame.bgra.size(), frame.bgra.begin());
+  for (size_t i = 3; i < frame.bgra.size(); i += 4) frame.bgra[i] = 255;
+  SelectObject(dc, oldBitmap); DeleteObject(bitmap); DeleteDC(dc);
+  return frame;
+}
+
+void TestRenderedSubtitleStressRegressions() {
+  rc::CroppedImage output;
+  rc::SubtitleCollector grid(590, 690);
+  for (int i = 0; i < 10; ++i)
+    CHECK(grid.Push(MakeFontSubtitleFrame(i, 0, nullptr), output, 10000) ==
+          rc::SubtitleUpdate::Pending);
+  CHECK(grid.Count() == 0);
+
+  rc::SubtitleCollector moving(910, 1020);
+  for (int i = 0; i < 12; ++i)
+    moving.Push(MakeFontSubtitleFrame(i, 1,
+        L"背景剧烈运动，文字始终完全不变  Fixed caption"), output, 10000);
+  CHECK(moving.Count() == 1);
+
+  output = {};
+  rc::SubtitleCollector changed(590, 690);
+  for (int i = 0; i < 12; ++i)
+    changed.Push(MakeFontSubtitleFrame(i, 2, L"今天晚上我们先回家。"), output, 10000);
+  for (int i = 12; i < 24; ++i)
+    changed.Push(MakeFontSubtitleFrame(i, 2, L"今天晚上我们先出发。"), output, 10000);
+  CHECK(changed.Count() == 2);
 }
 
 void TestTextRendering() {
@@ -1483,9 +1734,12 @@ int wmain() {
   TestPenPressureCurve();
   TestPenSnapAndLineDensity();
   TestAnnotationGeometry();
+  TestSubtitleCollector();
+  TestRenderedSubtitleStressRegressions();
   TestTextRendering();
   TestExportUsesFrameAsShadow();
   TestMosaic();
+  TestMosaicPreviewPatch();
   TestMosaicBlur();
   TestMosaicFeather();
   TestMosaicCoverAndNoise();

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(RC-ScreenShot VERSION 0.7.12 LANGUAGES C CXX)
+project(RC-ScreenShot VERSION 0.7.13 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,6 +42,7 @@ set(RC_SOURCES
   src/main.cpp
   src/overlay.cpp
   src/stitch.cpp
+  src/subtitle.cpp
   src/unit_detector.cpp
   src/uia_detector.cpp
   src/resources.rc
@@ -78,6 +79,7 @@ if(RC_BUILD_TESTS)
     src/editor.cpp
     src/exporter.cpp
     src/stitch.cpp
+    src/subtitle.cpp
     src/unit_detector.cpp
     src/uia_detector.cpp
   )
@@ -96,7 +98,7 @@ if(RC_BUILD_TESTS)
   target_link_libraries(rc_capture_smoke PRIVATE d3d11 dxgi dwmapi ole32 gdi32 user32 imm32)
 
   add_executable(rc_overlay_smoke WIN32 EXCLUDE_FROM_ALL
-    tests/overlay_smoke.cpp src/capture.cpp src/config.cpp src/editor.cpp src/annotation.cpp src/overlay.cpp src/stitch.cpp src/unit_detector.cpp src/uia_detector.cpp
+    tests/overlay_smoke.cpp src/capture.cpp src/config.cpp src/editor.cpp src/annotation.cpp src/overlay.cpp src/stitch.cpp src/subtitle.cpp src/unit_detector.cpp src/uia_detector.cpp
   )
   target_include_directories(rc_overlay_smoke PRIVATE src)
   target_compile_definitions(rc_overlay_smoke PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -106,7 +108,7 @@ if(RC_BUILD_TESTS)
   )
 
   add_executable(rc_bar_dump EXCLUDE_FROM_ALL
-    tests/bar_dump.cpp src/capture.cpp src/config.cpp src/editor.cpp src/annotation.cpp src/overlay.cpp src/stitch.cpp src/unit_detector.cpp src/uia_detector.cpp
+    tests/bar_dump.cpp src/capture.cpp src/config.cpp src/editor.cpp src/annotation.cpp src/overlay.cpp src/stitch.cpp src/subtitle.cpp src/unit_detector.cpp src/uia_detector.cpp
   )
   target_include_directories(rc_bar_dump PRIVATE src)
   target_compile_definitions(rc_bar_dump PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)

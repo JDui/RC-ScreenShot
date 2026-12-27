@@ -34,6 +34,7 @@ void InitializeArrow(ShapeCommand& shape, ArrowOptions options) {
   std::uniform_real_distribution<float> magnitude(.72f, 1.22f);
   const float side = (random() & 1) ? 1.0f : -1.0f;
   shape.arrow = options;
+  shape.bendOffset = {};
   shape.bendA = side * magnitude(random);
   shape.bendB = -side * magnitude(random);
 }
@@ -43,11 +44,17 @@ ArrowPath MakeArrowPath(const ShapeCommand& shape) {
   const float x = tip.x - start.x, y = tip.y - start.y;
   const float length = std::max(.001f, std::hypot(x, y));
   const float bend = shape.arrow.Curved() ? shape.arrow.curvature * std::min(length * .72f, 560.0f) : 0;
+  // The two inner cubic weights sum to 3/4 at t=1/2. Offset both
+  // controls together, preserving the original S-curve and its curvature slider.
+  const PointF offset = shape.arrow.Curved() ? shape.bendOffset : PointF{};
+  const float dx = (x * offset.x - y * offset.y) * (4.f / 3);
+  const float dy = (y * offset.x + x * offset.y) * (4.f / 3);
   const auto control = [&](float t, float side) {
-    return PointF{start.x + x * t - y / length * bend * side,
-                  start.y + y * t + x / length * bend * side};
+    return PointF{start.x + x * t - y / length * bend * side + dx,
+                  start.y + y * t + x / length * bend * side + dy};
   };
   ArrowPath path{start, control(1.f / 3, shape.bendA), control(2.f / 3, shape.bendB), tip, tip};
+  path.bendHandle = path.At(.5f);  // Before trimming the shaft for hollow heads.
   const float head = std::min(length * .42f, std::max(8.f, shape.style.stroke.width * 3.8f));
   const bool open = shape.arrow.kind == ArrowKind::Open || shape.arrow.kind == ArrowKind::Curve;
   // Trim the cubic at the head base so the dashed shaft cannot show through a hollow tip.
@@ -68,6 +75,17 @@ ArrowPath MakeArrowPath(const ShapeCommand& shape) {
   path.left = {base.x + nx, base.y + ny};
   path.right = {base.x - nx, base.y - ny};
   return path;
+}
+
+void SetArrowBendHandle(ShapeCommand& shape, PointF point) {
+  if (shape.kind != ShapeKind::Arrow || !shape.arrow.Curved()) return;
+  const float x = shape.end.x - shape.start.x, y = shape.end.y - shape.start.y;
+  const float squared = x * x + y * y;
+  if (squared < 1.f) return;
+  const auto current = MakeArrowPath(shape).bendHandle;
+  const float dx = point.x - current.x, dy = point.y - current.y;
+  shape.bendOffset.x += (dx * x + dy * y) / squared;
+  shape.bendOffset.y += (dy * x - dx * y) / squared;
 }
 
 float CornerRadius(const ShapeCommand& shape) {

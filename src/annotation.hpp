@@ -9,11 +9,13 @@ namespace rc {
 struct ArrowPath {
   PointF start, controlA, controlB, end;
   PointF tip, left, right;
+  PointF bendHandle;
   PointF At(float t) const;
 };
 
 void InitializeArrow(ShapeCommand& shape, ArrowOptions options);
 ArrowPath MakeArrowPath(const ShapeCommand& shape);
+void SetArrowBendHandle(ShapeCommand& shape, PointF point);
 float CornerRadius(const ShapeCommand& shape);
 struct LinePattern {
   float dash = 0;

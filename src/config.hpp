@@ -84,6 +84,7 @@ struct AppConfig {
   TextSetting text{};
   StrokeSetting frame{};
   bool frameEnabled = false;
+  bool quickCancel = false;
   MosaicStyle mosaicStyle = MosaicStyle::Pixel;
   float mosaicBrushSize = 32.0f;
   int mosaicPixelSize = 16;

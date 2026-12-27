@@ -366,6 +366,7 @@ AppConfig ConfigStore::Load(std::wstring* warning) const {
     }
     LoadStroke(editor->Find("frame"), config.frame);
     config.frameEnabled = ReadBool(editor, "frameEnabled", config.frameEnabled);
+    config.quickCancel = ReadBool(editor, "quickCancel", config.quickCancel);
     if (const Json* mosaic = editor->Find("mosaic")) {
       const auto style = ReadWide(mosaic, "style", L"pixel");
       config.mosaicStyle = style == L"cover" ? MosaicStyle::Cover :
@@ -436,6 +437,7 @@ bool ConfigStore::Save(const AppConfig& config, std::wstring* error) const {
          << ", \"outlineWidth\": " << config.text.outlineWidth << "}";
   stream << ",\n    \"frame\": "; WriteStroke(stream, config.frame, 4);
   stream << ",\n    \"frameEnabled\": " << (config.frameEnabled ? "true" : "false");
+  stream << ",\n    \"quickCancel\": " << (config.quickCancel ? "true" : "false");
   stream << ",\n    \"mosaic\": {\"style\": \""
          << (config.mosaicStyle == MosaicStyle::Cover ? "cover" :
              config.mosaicStyle == MosaicStyle::Blur ? "blur" : "pixel")

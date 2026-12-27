@@ -50,6 +50,8 @@ struct ShapeCommand {
   float bendA = 1.0f;
   float bendB = -1.0f;
   float lineDensity = 1.0f;
+  // User displacement of the cubic midpoint in chord-relative coordinates.
+  PointF bendOffset{};
 };
 
 uint32_t NewMosaicSeed();
@@ -69,6 +71,14 @@ struct MosaicCommand {
   // Keep the same grain through repaint, undo, re-baking and export.
   uint32_t noiseSeed = NewMosaicSeed();
 };
+
+struct MosaicPatch {
+  int left = 0, top = 0, width = 0, height = 0;
+  std::vector<uint8_t> bgra;
+};
+
+MosaicPatch BuildMosaicPreview(const uint8_t* pixels, int width, int height, int stride,
+                               const MosaicCommand& command);
 
 struct TextCommand {
   PointF origin{};

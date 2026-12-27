@@ -180,10 +180,9 @@ PointF ConstrainShapeEnd(ShapeKind kind, PointF start, PointF end, const RectF& 
 }
 
 float PenWidthScaleForSpeed(float pixelsPerSecond) {
-  // Slow movement deposits a wider stroke while quick movement produces a lighter line. The
-  // square-root response keeps normal handwriting in the expressive part of the curve.
+  // Preserve more width through slow turns, tapering faster near full speed.
   const float normalized = std::clamp(std::max(0.0f, pixelsPerSecond) / 1400.0f, 0.0f, 1.0f);
-  return std::lerp(1.35f, 0.55f, std::sqrt(normalized));
+  return std::lerp(1.35f, 0.55f, std::pow(normalized, 1.5f));
 }
 
 float PenPointWidth(const PenCommand& command, size_t index) {
@@ -562,6 +561,44 @@ void MipmapBlur(std::vector<uint8_t>& image, int width, int height, int stride,
 }
 
 }  // namespace
+
+MosaicPatch BuildMosaicPreview(const uint8_t* pixels, int width, int height, int stride,
+                               const MosaicCommand& command) {
+  if (!pixels || width <= 0 || height <= 0 || stride < width * 4) return {};
+  const RectF affect = MosaicAffectBounds(command, width, height);
+  int left = std::clamp(static_cast<int>(std::floor(affect.left)), 0, width);
+  int top = std::clamp(static_cast<int>(std::floor(affect.top)), 0, height);
+  int right = std::clamp(static_cast<int>(std::ceil(affect.right)), 0, width);
+  int bottom = std::clamp(static_cast<int>(std::ceil(affect.bottom)), 0, height);
+  if (right <= left || bottom <= top) return {};
+  // Keep the same tile origin and blur samples as a full-image export.
+  if (command.style == MosaicStyle::Pixel) {
+    const int block = std::max(2, command.pixelSize);
+    left -= left % block;
+    top -= top % block;
+    right = std::min(width, (right + block - 1) / block * block);
+    bottom = std::min(height, (bottom + block - 1) / block * block);
+  } else if (command.style == MosaicStyle::Blur) {
+    const int radius = std::clamp(static_cast<int>(std::lround(command.blurRadius)), 1, 64);
+    left = std::max(0, left - radius);
+    top = std::max(0, top - radius);
+    right = std::min(width, right + radius);
+    bottom = std::min(height, bottom + radius);
+  }
+  MosaicPatch patch{left, top, right - left, bottom - top};
+  const int pitch = patch.width * 4;
+  patch.bgra.resize(static_cast<size_t>(pitch) * patch.height);
+  for (int y = 0; y < patch.height; ++y)
+    std::memcpy(patch.bgra.data() + static_cast<size_t>(y) * pitch,
+                pixels + static_cast<size_t>(top + y) * stride + left * 4, pitch);
+  EditCommand local = command;
+  auto& mask = std::get<MosaicCommand>(local);
+  mask.bounds.left -= left; mask.bounds.right -= left;
+  mask.bounds.top -= top; mask.bounds.bottom -= top;
+  for (auto& point : mask.points) { point.x -= left; point.y -= top; }
+  ApplyMosaics(patch.bgra, patch.width, patch.height, pitch, {&local, 1});
+  return patch;
+}
 
 void ApplyMosaics(std::vector<uint8_t>& bgra, int width, int height, int stride,
                   std::span<const EditCommand> commands, std::span<uint8_t> touched) {
