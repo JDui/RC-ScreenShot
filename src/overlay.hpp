@@ -10,6 +10,7 @@
 
 #include <d2d1.h>
 #include <dwrite.h>
+#include <array>
 #include <future>
 
 namespace rc {
@@ -159,7 +160,16 @@ class CaptureOverlay {
   void DragSubtitleBand(POINT point);
   void BeginSubtitleCapture(bool play);
   void SubtitleTick();
+  void ObserveSubtitleMotion(const CroppedImage& frame);
+  void PauseSubtitlePlayback();
   void EndSubtitleCapture();
+  RECT SubtitleCutBounds(int index) const;
+  RECT SubtitleDeleteRect(int index) const;
+  std::optional<int> HitSubtitleDelete(POINT point) const;
+  void DrawSubtitleDeletes();
+  void DeleteSubtitleRow(int index, bool redo = false);
+  void UndoSubtitleDelete();
+  void RefreshSubtitleReview();
   void ShowCaptureControls();
   RECT ToolbarLongFinishRect() const;
   RECT ToolbarLongCancelRect() const;
@@ -542,6 +552,26 @@ class CaptureOverlay {
   std::future<CroppedImage> subtitleFrame_;
   bool subtitleManual_ = false;
   bool subtitleControlsInside_ = false;
+  struct SubtitlePlayback {
+    HWND target, root;
+    DWORD process, thread;
+    POINT screen, client;
+    std::array<uint8_t, 64 * 12> samples{};
+    bool sampled = false;
+    std::chrono::steady_clock::time_point motion{};
+  };
+  std::optional<SubtitlePlayback> subtitlePlayback_;
+  struct SubtitleCut {
+    int index, start;
+    std::vector<uint8_t> pixels;
+    RectF crop;
+    EditorDocument document;
+    bool hadMosaicBase;
+  };
+  int subtitleRowCount_ = 0;
+  std::optional<int> pressedSubtitleRow_;
+  std::vector<SubtitleCut> subtitleUndo_;
+  std::vector<int> subtitleRedo_;
   bool longCaptureMode_ = false;   // toolbar flipped to the long-capture bar
   bool scrollCapturing_ = false;   // auto-scroll running, live preview active
   ScrollStop scrollStop_ = ScrollStop::None;

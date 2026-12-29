@@ -12,11 +12,12 @@ namespace {
 // dark and a light area is not a stroke. Keep the polarity separate so the
 // dark outline of light lettering cannot become a second copy after a cut.
 struct Marks {
-  std::vector<int> light, dark;
+  std::vector<int> light, dark, outline;
 };
 
 Marks StrokeMap(const CroppedImage& frame, int top, int height) {
   const int width = frame.width;
+  const int maxOutlinedStroke = std::clamp(width / 36, 8, 76);
   const int maxStroke = std::clamp(width / 120, 5, 24);
   const int cell = std::clamp(width / 720, 1, 4);
   const int columns = (width + cell - 1) / cell;
@@ -41,16 +42,24 @@ Marks StrokeMap(const CroppedImage& frame, int top, int height) {
       if (!sign || sign == tone[x - 1]) continue;
       int end = x + 1;
       while (end < width && tone[end] == sign) ++end;
-      if (end == width || end - x > maxStroke) { x = end - 1; continue; }
+      if (end == width || end - x > (sign > 0 ? maxOutlinedStroke : maxStroke)) { x = end - 1; continue; }
       const int middle = (x + end - 1) / 2;
       int left = 0, right = 0;
       for (int step = 0; step <= cell; ++step) {
         left = std::max(left, sign * (luma[middle] - luma[std::max(0, x - 1 - step)]));
         right = std::max(right, sign * (luma[middle] - luma[std::min(width - 1, end + step)]));
       }
-      if (std::min(left, right) >= 78) {
+      // Dark clothing and equipment often have narrow seams. For dark
+      // ink require a light surround on both sides, not a midtone edge.
+      const int contrast = std::min(left, right);
+      if (contrast >= 78 && (sign > 0 || luma[middle] + contrast >= 165)) {
         const int id = (y / cell) * columns + middle / cell;
-        (sign > 0 ? map.light : map.dark).push_back(id);
+        // Bold outlined captions can be wider than ordinary text. Both
+        // edges must run into a dark border, even over bright scenery.
+        const bool outlined = sign > 0 && luma[middle] >= 198 &&
+                              luma[middle] - contrast <= 76;
+        if (outlined) map.outline.push_back(id);
+        if (end - x <= maxStroke) (sign > 0 ? map.light : map.dark).push_back(id);
         first = std::min(first, middle);
         last = middle;
         // A rendered glyph usually has intermediate edge tones. Track them
@@ -60,8 +69,11 @@ Marks StrokeMap(const CroppedImage& frame, int top, int height) {
           return -delta >= 16 && -delta <= contrast - 16;
         };
         if (intermediate(x - 1, left) || intermediate(x, left) ||
-            intermediate(end - 1, right) || intermediate(end, right))
-          (sign > 0 ? softened.light : softened.dark).push_back(id);
+            intermediate(end - 1, right) || intermediate(end, right)) {
+          if (outlined) softened.outline.push_back(id);
+          if (end - x <= maxStroke)
+            (sign > 0 ? softened.light : softened.dark).push_back(id);
+        }
       }
       x = end - 1;
     }
@@ -70,7 +82,7 @@ Marks StrokeMap(const CroppedImage& frame, int top, int height) {
   // Limit this stricter test to edge texture spanning most of the band.
   // This also works when a video starts with text over the pattern.
   if (busyRows * 4 > height * 3) map = std::move(softened);
-  for (auto* strokes : {&map.light, &map.dark}) {
+  for (auto* strokes : {&map.light, &map.dark, &map.outline}) {
     std::sort(strokes->begin(), strokes->end());
     strokes->erase(std::unique(strokes->begin(), strokes->end()), strokes->end());
   }
@@ -129,6 +141,18 @@ std::vector<int> StableText(const std::vector<int>& before, const std::vector<in
   // A repeating texture covering the entire band has no text baseline.
   if (wideRows * 4 > rows * 3) return {};
   if (cluttered && result.size() < size_t(minRows * std::max(4, columns / 96))) return {};
+  // Scattered highlights at opposite ends of the band can span an
+  // entire line. Require a local group of strokes as well.
+  const int neighbourhood = std::max(30, columns / 8);
+  std::vector<int> groups(columns / neighbourhood + 2);
+  int peak = 0;
+  for (int p : result) {
+    const int group = (p % columns) / neighbourhood;
+    ++groups[group];
+    peak = std::max(peak, groups[group] + std::max(group ? groups[group - 1] : 0,
+                                                   groups[group + 1]));
+  }
+  if (peak < std::clamp(columns / 18, 10, 64)) return {};
   return result;
 }
 
@@ -186,10 +210,31 @@ SubtitleUpdate SubtitleCollector::Push(const CroppedImage& frame, CroppedImage& 
   auto map = StrokeMap(frame, bandOnly ? 0 : top_, band);
   auto light = StableText(previousLight_, map.light, frame.width, band);
   auto dark = StableText(previousDark_, map.dark, frame.width, band);
+  auto outline = StableText(previousOutline_, map.outline, frame.width, band);
+  const auto columns = frame.width / std::clamp(frame.width / 720, 1, 4);
+  const size_t strong = std::max(24, columns / 8);
+  const bool hasOutline = outline.size() >= strong;
+  const bool outlineTransition = std::max(previousOutline_.size(), map.outline.size()) >= strong &&
+      2 * outline.size() < std::max(previousOutline_.size(), map.outline.size());
+  previousOutline_ = std::move(map.outline);
   previousLight_ = std::move(map.light);
   previousDark_ = std::move(map.dark);
-  if (!manual && ((light.empty() && dark.empty()) || SameLine(acceptedLight_, light, frame.width) ||
-                  SameLine(acceptedDark_, dark, frame.width))) return SubtitleUpdate::Pending;
+  if (!manual) {
+    // An intersection across a cut can retain only the unchanged words
+    // or a few background edges. Wait for the new glyphs to settle.
+    if (outlineTransition) return SubtitleUpdate::Pending;
+    if (hasOutline && !acceptedOutline_.empty()) {
+      // A changed word can keep almost the same outer silhouette. Check
+      // for replacement ink on the inside as well as the surrounding edge.
+      if (SameLine(acceptedOutline_, outline, frame.width) &&
+          !(WordChanged(acceptedLight_, light, frame.width) &&
+            WordChanged(acceptedDark_, dark, frame.width))) return SubtitleUpdate::Pending;
+    } else if ((!hasOutline && light.empty() && dark.empty()) ||
+               SameLine(acceptedLight_, light, frame.width) ||
+               SameLine(acceptedDark_, dark, frame.width)) {
+      return SubtitleUpdate::Pending;
+    }
+  }
 
   const int rows = count_ ? band : bottom_;
   const int start = count_ ? output.height + 1 : 0;
@@ -208,6 +253,8 @@ SubtitleUpdate SubtitleCollector::Push(const CroppedImage& frame, CroppedImage& 
     std::memcpy(output.bgra.data() + size_t(start + row) * stride,
                 frame.bgra.data() + size_t(source + row) * frame.stride, stride);
   ++count_;
+  acceptedOutline_ = manual ? previousOutline_ : std::move(outline);
+  if (acceptedOutline_.size() < strong) acceptedOutline_.clear();
   acceptedLight_ = manual ? previousLight_ : std::move(light);
   acceptedDark_ = manual ? previousDark_ : std::move(dark);
   return SubtitleUpdate::Added;

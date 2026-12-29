@@ -19,8 +19,8 @@ class SubtitleCollector {
  private:
   int top_, bottom_;
   int count_ = 0;
-  std::vector<int> previousLight_, previousDark_;
-  std::vector<int> acceptedLight_, acceptedDark_;
+  std::vector<int> previousLight_, previousDark_, previousOutline_;
+  std::vector<int> acceptedLight_, acceptedDark_, acceptedOutline_;
 };
 
 }  // namespace rc

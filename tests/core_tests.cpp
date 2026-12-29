@@ -208,6 +208,24 @@ void TestEditorHistory() {
   CHECK(document.Commands().size() == 3);
 }
 
+void TestSubtitleEditCoordinates() {
+  rc::EditorDocument doc;
+  doc.Add(rc::TextCommand{{4, 17}, L"删去", {}});
+  doc.Add(rc::PenCommand{{{1, 8}, {3, 23}, {5, 45}}, {}});
+  rc::MosaicCommand mosaic;
+  mosaic.brush = false;
+  mosaic.bounds = {8, 40, 36, 60};
+  doc.Add(mosaic);
+  CHECK(doc.Undo());
+  doc.EraseRows(10, 20);
+  CHECK(doc.Size() == 1 && doc.CanRedo());
+  const auto& points = std::get<rc::PenCommand>(*doc.At(0)).points;
+  CHECK(points[0].y == 8 && points[1].y == 10 && points[2].y == 25);
+  CHECK(doc.Redo());
+  const auto& rect = std::get<rc::MosaicCommand>(*doc.At(1)).bounds;
+  CHECK(rect.top == 20 && rect.bottom == 40 && rect.left == 8 && rect.right == 36);
+}
+
 void TestBlankCaptureGuard() {
   rc::DesktopSnapshot snapshot;
   snapshot.virtualBounds = {0, 0, 16, 16};
@@ -513,6 +531,32 @@ rc::CroppedImage MakeFontSubtitleFrame(int frameNumber, int scene, const wchar_t
   for (size_t i = 3; i < frame.bgra.size(); i += 4) frame.bgra[i] = 255;
   SelectObject(dc, oldBitmap); DeleteObject(bitmap); DeleteDC(dc);
   return frame;
+}
+
+void TestSubtitleSeamsAndThickStrokes() {
+  // Dark seams stay still across frames while the surrounding fabric moves.
+  // Real caption strokes here are wider than the ordinary narrow-ink filter.
+  rc::SubtitleCollector collector(12, 80);
+  rc::CroppedImage output;
+  for (int i = 0; i < 10; ++i) {
+    rc::CroppedImage frame{720, 80, 720 * 4};
+    frame.bgra.resize(size_t(frame.stride) * frame.height);
+    const bool caption = (i >= 2 && i <= 4) || i >= 7;
+    for (int y = 0; y < frame.height; ++y) for (int x = 0; x < frame.width; ++x) {
+      const bool seam = y >= 24 && y < 64 && x >= 60 && x < 180 && x % 12 < 4;
+      int shade = seam ? 24 : 122 + (x + y + 5 * i) % 30;
+      if (caption && y >= 26 && y < 60 && x >= 236 && x < 532) {
+        const int u = (x - 236 + (i >= 7 ? 12 : 0)) % 32;
+        if (u < 21) shade = u >= 4 && u < 17 ? 249 : 7;
+      }
+      auto* p = frame.bgra.data() + y * frame.stride + x * 4;
+      p[0] = p[1] = p[2] = static_cast<uint8_t>(shade);
+      p[3] = 255;
+    }
+    const auto result = collector.Push(frame, output, 1000);
+    CHECK(result == ((i == 3 || i == 8) ? rc::SubtitleUpdate::Added : rc::SubtitleUpdate::Pending));
+  }
+  CHECK(collector.Count() == 2);
 }
 
 void TestRenderedSubtitleStressRegressions() {
@@ -1730,11 +1774,13 @@ int wmain() {
   TestConfigRoundTrip();
   TestConfigDamagedFieldRecovery();
   TestEditorHistory();
+  TestSubtitleEditCoordinates();
   TestBlankCaptureGuard();
   TestPenPressureCurve();
   TestPenSnapAndLineDensity();
   TestAnnotationGeometry();
   TestSubtitleCollector();
+  TestSubtitleSeamsAndThickStrokes();
   TestRenderedSubtitleStressRegressions();
   TestTextRendering();
   TestExportUsesFrameAsShadow();

@@ -70,6 +70,40 @@ void EditorDocument::Translate(float dx, float dy) {
   }
 }
 
+void EditorDocument::EraseRows(int top, int rows) {
+  if (rows <= 0) return;
+  size_t kept = 0, active = 0;
+  for (size_t i = 0; i < commands_.size(); ++i) {
+    bool survives = false;
+    const auto collapse = [&](float& y) {
+      if (y < top || y >= top + rows) survives = true;
+      if (y >= top) y = std::max(float(top), y - rows);
+    };
+    auto& command = commands_[i];
+    if (auto* pen = std::get_if<PenCommand>(&command)) {
+      for (auto& p : pen->points) collapse(p.y);
+    } else if (auto* shape = std::get_if<ShapeCommand>(&command)) {
+      collapse(shape->start.y);
+      collapse(shape->end.y);
+    } else if (auto* mosaic = std::get_if<MosaicCommand>(&command)) {
+      if (mosaic->brush) {
+        for (auto& p : mosaic->points) collapse(p.y);
+      } else {
+        collapse(mosaic->bounds.top);
+        collapse(mosaic->bounds.bottom);
+      }
+    } else if (auto* text = std::get_if<TextCommand>(&command)) {
+      collapse(text->origin.y);
+    }
+    if (!survives) continue;
+    if (i < cursor_) ++active;
+    if (kept != i) commands_[kept] = std::move(command);
+    ++kept;
+  }
+  commands_.resize(kept);
+  cursor_ = active;
+}
+
 RectF NormalizeRect(PointF a, PointF b) {
   return {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)};
 }

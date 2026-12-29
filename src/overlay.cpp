@@ -15,6 +15,7 @@
 #include <cwctype>
 #include <limits>
 #include <string_view>
+#include <utility>
 
 namespace rc {
 namespace {
@@ -42,6 +43,8 @@ constexpr UINT_PTR kTextCaretTimer = 11;
 // Long-capture cadence: a 30 ms scheduler tick dispatches a capture+stitch
 // step every kScrollStepMs, then wheels one notch so the page keeps moving.
 constexpr UINT kScrollTickMs = 30;
+constexpr auto kSubtitleInterval = std::chrono::milliseconds(90);
+constexpr float kSubtitleGutter = 40.0f;
 constexpr UINT kScrollStepMs = 120;
 constexpr int kScrollMinFrameWidth = 64;
 constexpr int kScrollMinFrameHeight = 120;
@@ -991,6 +994,13 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
     }
     case WM_LBUTTONUP: {
       POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      if (pressedSubtitleRow_) {
+        const int index = *pressedSubtitleRow_;
+        pressedSubtitleRow_.reset();
+        if (GetCapture() == hwnd_) ReleaseCapture();
+        if (HitSubtitleDelete(point) == index) DeleteSubtitleRow(index);
+        return 0;
+      }
       if (subtitleStartPressed_) {
         const bool play = *subtitleStartPressed_;
         subtitleStartPressed_.reset();
@@ -1038,6 +1048,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
       return 0;
     }
     case WM_CAPTURECHANGED:
+      pressedSubtitleRow_.reset();
       subtitleStartPressed_.reset();
       bandDrag_ = BandDrag::None;
       if (drawing_) CancelEditGesture();
@@ -1059,7 +1070,8 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
       // Windows replaces a rapid second button-down with DBLCLK. Keep the
       // second drag available, but never click through a changing toolbar.
       const POINT down{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-      if (!editing_ || toolbarClick_ || longCaptureMode_ || Contains(ToolbarRect(), down)) return 0;
+      if (!editing_ || toolbarClick_ || longCaptureMode_ || Contains(ToolbarRect(), down) ||
+          HitSubtitleDelete(down)) return 0;
       if (!textEdit_ && tool_ != Tool::Text && tool_ != Tool::Select)
         return HandleMessage(WM_LBUTTONDOWN, wParam, lParam);
       // While text editing is live, double-click selects the word/cluster at
@@ -1153,7 +1165,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
       const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
       if (IsDrawingModifier(wParam)) { RefreshShapeConstraint(); return 0; }
       if (wParam == VK_ESCAPE) { HandleEscape(); return 0; }
-      if (drawing_ || propertySliderDragging_ || toolbarDragging_) return 0;
+      if (drawing_ || propertySliderDragging_ || toolbarDragging_ || pressedSubtitleRow_) return 0;
       if (scrollCapturing_) {
         if (wParam == VK_RETURN && !(lParam & (1LL << 30))) FinishScrollCapture();
         else if (wParam == VK_SPACE && subtitles_ && !(lParam & (1LL << 30)))
@@ -1183,7 +1195,7 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
         // reveals lower rows.
         if (longCaptureResult_) {
           const D2D1_RECT_F viewport = LongPreviewViewportRect();
-          const float viewportH = viewport.bottom - viewport.top;
+          const float viewportH = (viewport.bottom - viewport.top) / LongPreviewScale();
           const float maxScroll = std::max(0.0f,
               static_cast<float>(longCaptureResult_->height) - viewportH);
           float delta = 0.0f;
@@ -1201,6 +1213,16 @@ LRESULT CaptureOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam
           if (wParam == VK_HOME || wParam == VK_END) {
             ClampLongPreviewScroll();
             InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+          }
+        }
+        if (control && longPreviewStage_ == LongPreviewStage::View) {
+          if (wParam == 'Z' && !subtitleUndo_.empty()) {
+            UndoSubtitleDelete();
+            return 0;
+          }
+          if (wParam == 'Y' && !subtitleRedo_.empty()) {
+            DeleteSubtitleRow(subtitleRedo_.back(), true);
             return 0;
           }
         }
@@ -3087,7 +3109,8 @@ void CaptureOverlay::SelectTool(Tool tool) {
 }
 
 void CaptureOverlay::HandleEscape() {
-  if (bandDrag_ != BandDrag::None || subtitleStartPressed_) {
+  if (bandDrag_ != BandDrag::None || subtitleStartPressed_ || pressedSubtitleRow_) {
+    pressedSubtitleRow_.reset();
     if (bandDrag_ != BandDrag::None) {
       bandTop_ = bandBeforeTop_;
       bandBottom_ = bandBeforeBottom_;
@@ -5495,25 +5518,30 @@ void CaptureOverlay::BeginSubtitleCapture(bool play) {
     StopScrolling(ScrollStop::CaptureFailed);
     return;
   }
+  subtitlePlayback_.reset();
   if (play) {
     // One opt-in client click, delivered only to the visible window at
     // the centre of the video. Never move the pointer or retry a toggle.
     POINT point{(scrollRegion_.left + scrollRegion_.right) / 2,
                 (scrollRegion_.top + scrollRegion_.bottom) / 2};
+    const POINT screen = point;
     const HWND target = WindowFromPoint(point);
+    const HWND root = target ? GetAncestor(target, GA_ROOT) : nullptr;
     DWORD pid = 0;
+    const DWORD thread = target ? GetWindowThreadProcessId(target, &pid) : 0;
     RECT client{};
-    if (target && GetWindowThreadProcessId(target, &pid) && pid != GetCurrentProcessId() &&
-        target != GetDesktopWindow() && GetAncestor(target, GA_ROOT) != GetShellWindow() &&
+    if (thread && pid != GetCurrentProcessId() && root &&
+        target != GetDesktopWindow() && root != GetShellWindow() &&
         IsWindowEnabled(target) && ScreenToClient(target, &point) &&
         GetClientRect(target, &client) && PtInRect(&client, point)) {
       const auto position = MAKELPARAM(point.x, point.y);
-      if (PostMessageW(target, WM_LBUTTONDOWN, MK_LBUTTON, position))
-        PostMessageW(target, WM_LBUTTONUP, 0, position);
+      if (PostMessageW(target, WM_LBUTTONDOWN, MK_LBUTTON, position) &&
+          PostMessageW(target, WM_LBUTTONUP, 0, position))
+        subtitlePlayback_ = SubtitlePlayback{target, root, pid, thread, screen, point};
     }
   }
   SetFocus(hwnd_);
-  scrollLastStep_ = std::chrono::steady_clock::now();
+  scrollLastStep_ = std::chrono::steady_clock::now() - kSubtitleInterval;
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -5528,6 +5556,7 @@ void CaptureOverlay::SubtitleTick() {
       return;
     }
     scrollStuckCount_ = 0;
+    ObserveSubtitleMotion(frame);
     const int oldHeight = scrollImage_.height;
     // If the toolbar must sit over fullscreen video, keep the unobscured
     // opening shot and refresh only its subtitle band until the first line.
@@ -5555,7 +5584,7 @@ void CaptureOverlay::SubtitleTick() {
     }
   }
   const auto now = std::chrono::steady_clock::now();
-  if (!subtitleManual_ && now - scrollLastStep_ < 150ms) return;
+  if (!subtitleManual_ && now - scrollLastStep_ < kSubtitleInterval) return;
   scrollLastStep_ = now;
   RECT region = scrollRegion_;
   region.bottom = region.top + bandBottom_;
@@ -5572,7 +5601,52 @@ void CaptureOverlay::SubtitleTick() {
   });
 }
 
+// A player may ignore a posted click or the user may pause it manually.
+// Only toggle back after observing recent motion in the same video band.
+void CaptureOverlay::ObserveSubtitleMotion(const CroppedImage& frame) {
+  if (!subtitlePlayback_) return;
+  const int height = bandBottom_ - bandTop_;
+  if (height <= 0 || frame.height < height || frame.width <= 0 ||
+      frame.stride < frame.width * 4 || frame.bgra.size() < size_t(frame.height) * frame.stride) return;
+  auto& playback = *subtitlePlayback_;
+  int changed = 0;
+  for (int y = 0; y < 12; ++y) {
+    const int row = frame.height - height + (2 * y + 1) * height / 24;
+    for (int x = 0; x < 64; ++x) {
+      const int col = (2 * x + 1) * frame.width / 128;
+      const auto* p = frame.bgra.data() + size_t(row) * frame.stride + 4 * col;
+      const uint8_t luma = static_cast<uint8_t>((p[0] + 2 * p[1] + p[2]) / 4);
+      auto& sample = playback.samples[y * 64 + x];
+      if (std::abs(sample - luma) > 6) ++changed;
+      sample = luma;
+    }
+  }
+  if (playback.sampled && changed >= 8) playback.motion = std::chrono::steady_clock::now();
+  playback.sampled = true;
+}
+
+void CaptureOverlay::PauseSubtitlePlayback() {
+  const auto playback = std::exchange(subtitlePlayback_, std::nullopt);
+  if (!playback || playback->motion == std::chrono::steady_clock::time_point{} ||
+      std::chrono::steady_clock::now() - playback->motion > std::chrono::milliseconds(1200)) return;
+  // Never send a system media key or follow a different window under the
+  // mouse. Revalidate both the identity and the original client position.
+  const HWND target = playback->target;
+  DWORD pid = 0;
+  RECT client{};
+  POINT point = playback->screen;
+  if (WindowFromPoint(point) != target || GetAncestor(target, GA_ROOT) != playback->root ||
+      GetWindowThreadProcessId(target, &pid) != playback->thread || pid != playback->process ||
+      !IsWindowVisible(target) || !IsWindowEnabled(target) || !ScreenToClient(target, &point) ||
+      point.x != playback->client.x || point.y != playback->client.y ||
+      !GetClientRect(target, &client) || !PtInRect(&client, point)) return;
+  const auto position = MAKELPARAM(point.x, point.y);
+  if (PostMessageW(target, WM_LBUTTONDOWN, MK_LBUTTON, position))
+    PostMessageW(target, WM_LBUTTONUP, 0, position);
+}
+
 void CaptureOverlay::EndSubtitleCapture() {
+  PauseSubtitlePlayback();
   subtitles_.reset();
   subtitleFrame_ = {};
   subtitleControlsInside_ = false;
@@ -5703,7 +5777,10 @@ void CaptureOverlay::StopScrolling(ScrollStop reason) {
   scrollStop_ = reason;
   KillTimer(hwnd_, kScrollTimer);
   scrollProbe_ = {};
-  if (subtitles_) ShowCaptureControls();
+  if (subtitles_) {
+    PauseSubtitlePlayback();
+    ShowCaptureControls();
+  }
   if (scrollFinishPending_) CommitScrollCapture();
   else InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -5930,6 +6007,7 @@ void CaptureOverlay::CommitScrollCapture() {
     return;
   }
   scrollCapturing_ = false;
+  subtitleRowCount_ = subtitles_ ? subtitles_->Count() : 0;
   EndSubtitleCapture();
   ResetScrollCaptureRegion();
   longCaptureResult_ = std::make_shared<LongCaptureImage>(std::move(scrollImage_));
@@ -6017,8 +6095,17 @@ void CaptureOverlay::EnterLongPreview() {
   longPreviewAnimStart_ = std::chrono::steady_clock::now();
   longPreviewStageProgress_ = 0.0f;
   longPreviewStageAnimStart_ = longPreviewAnimStart_;
-  // Preserve the source bar's anchor on entry. The expanded work-area
-  // clamp accounts for the added property rows and the wider editor.
+  // Preserve the source anchor unless it would cover the delete gutter.
+  if (subtitleRowCount_) {
+    const auto first = SubtitleDeleteRect(0);
+    const auto toolbar = ToolbarRect();
+    const LONG width = toolbar.right - toolbar.left;
+    if (first.right > toolbar.left && first.left < toolbar.right &&
+        first.left - width - 8 >= longPreviewViewport_.left) {
+      toolbarPosition_ = {first.left - width - 8, toolbar.top};
+      toolbarPositionSet_ = true;
+    }
+  }
   SetTimer(hwnd_, kLongPreviewTimer, 16, nullptr);
   SetFocus(hwnd_);
   InvalidateRect(hwnd_, nullptr, FALSE);
@@ -6051,6 +6138,9 @@ void CaptureOverlay::BeginLongPreviewStage(LongPreviewStage stage) {
   if (textEdit_) CommitTextInput();
   selectedCommand_.reset();
   tooltipVisible_ = false;
+  // A new crop or drawing session establishes a different edit history.
+  subtitleUndo_.clear();
+  subtitleRedo_.clear();
   longPreviewStage_ = stage;
   longPreviewDrag_ = LongPreviewDrag::None;
   longPreviewStageProgress_ = 0.0f;
@@ -6069,6 +6159,10 @@ void CaptureOverlay::ExitLongPreviewToBar() {
   if (!longPreview_) return;
   // Resume with the unmarked panorama, then reapply the editor commands
   // after merging. Otherwise overlap repair can expose a redacted pixel.
+  subtitleRowCount_ = 0;
+  pressedSubtitleRow_.reset();
+  subtitleUndo_.clear();
+  subtitleRedo_.clear();
   auto image = std::move(longCaptureResult_);
   if (image && !longMosaicBase_.empty()) image->bgra = std::move(longMosaicBase_);
   longPreview_ = false;
@@ -6138,10 +6232,13 @@ RECT CaptureOverlay::ActiveMonitorLocalRect() const {
   return monitorRect;
 }
 
-// Review always shows the stitched image at 1:1 (100%); the minimap and wheel
-// navigate vertically instead of a zoom slider.
+// Leave a small gutter for subtitle controls even on fullscreen video.
+// Only the preview can shrink. Captured pixels always retain their native size.
 float CaptureOverlay::LongPreviewScale() const {
-  return 1.0f;
+  if (!longCaptureResult_ || !subtitleRowCount_) return 1.f;
+  const auto view = LongPreviewViewportRect();
+  return std::clamp((view.right - view.left - kSubtitleGutter) /
+                    std::max(1, longCaptureResult_->width), .01f, 1.f);
 }
 
 // Screen-space top-left of the image: vertically centered when it fits,
@@ -6152,8 +6249,9 @@ D2D1_POINT_2F CaptureOverlay::LongPreviewImageOrigin() const {
   const float scale = LongPreviewScale();
   const float imageWidth = longCaptureResult_->width * scale;
   const float imageHeight = longCaptureResult_->height * scale;
+  const float gutter = subtitleRowCount_ ? kSubtitleGutter : 0.f;
   const float originX = viewport.left +
-      std::max(0.0f, (viewport.right - viewport.left - imageWidth) / 2.0f);
+      std::max(0.0f, (viewport.right - viewport.left - imageWidth - gutter) / 2.0f);
   float originY = viewport.top;
   if (imageHeight <= viewport.bottom - viewport.top) {
     originY += (viewport.bottom - viewport.top - imageHeight) / 2.0f;
@@ -6205,7 +6303,7 @@ void CaptureOverlay::DrawLongPreview() {
       D2D1::ColorF(0.0f, 0.02f, 0.05f, kLongPreviewDimAlpha * progress), &dim);
   renderTarget_->FillRectangle(fullscreen, dim.Get());
 
-  // The stitched image is drawn at 100%: wheel scrolls, the minimap navigates.
+  // Wheel and minimap navigation both use unscaled image rows.
   const D2D1_RECT_F viewport = LongPreviewViewportRect();
   renderTarget_->PushAxisAlignedClip(viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
   if (longCaptureResult_ && !longPreviewTiles_.empty() && longPreviewTileRows_ > 0) {
@@ -6348,8 +6446,144 @@ void CaptureOverlay::DrawLongPreview() {
       }
     }
   }
+  DrawSubtitleDeletes();
   DrawLongPreviewThumb();
   if (!RangeDragging()) DrawToolbar();
+}
+
+// The first strip starts immediately after the opening image. Every
+// subsequent strip has a one-pixel separator before it.
+RECT CaptureOverlay::SubtitleCutBounds(int index) const {
+  if (!longCaptureResult_ || index < 0 || index >= subtitleRowCount_) return {};
+  const int band = bandBottom_ - bandTop_;
+  const int start = bandTop_ + index * (band + 1) - (index ? 1 : 0);
+  const int rows = band + (subtitleRowCount_ > 1 ? 1 : 0);
+  if (start < 0 || band <= 0 || start + rows > longCaptureResult_->height ||
+      rows >= longCaptureResult_->height) return {};
+  // Removing the entire active crop would otherwise expose excluded pixels.
+  if (longCropAppliedValid_ && longCropApplied_.top >= start &&
+      longCropApplied_.bottom <= start + rows) return {};
+  return {0, start, longCaptureResult_->width, start + rows};
+}
+
+RECT CaptureOverlay::SubtitleDeleteRect(int index) const {
+  const auto cut = SubtitleCutBounds(index);
+  if (IsRectEmpty(&cut)) return {};
+  const auto origin = LongPreviewImageOrigin();
+  const float scale = LongPreviewScale();
+  const int band = bandBottom_ - bandTop_;
+  const int x = std::lround(origin.x + longCaptureResult_->width * scale + kSubtitleGutter / 2);
+  const float top = origin.y + (bandTop_ + index * (band + 1)) * scale;
+  const int y = std::lround(top + band * scale / 2);
+  const int half = std::clamp(int((band + 1) * scale / 2), 1, 14);
+  return {x - 14, y - half, x + 14, y + half};
+}
+
+std::optional<int> CaptureOverlay::HitSubtitleDelete(POINT point) const {
+  if (!longPreview_ || !subtitleRowCount_ || !longCaptureResult_ || longPreviewAnimating_ ||
+      longPreviewStage_ != LongPreviewStage::View || Contains(ToolbarRect(), point) ||
+      HitLongThumb(point) || !Contains(longPreviewViewport_, point)) return std::nullopt;
+  const float y = LongPreviewToImage(point).y;
+  const int index = static_cast<int>(std::floor((y - bandTop_) / (bandBottom_ - bandTop_ + 1)));
+  if (Contains(SubtitleDeleteRect(index), point)) return index;
+  return std::nullopt;
+}
+
+void CaptureOverlay::DrawSubtitleDeletes() {
+  if (!subtitleRowCount_ || longPreviewStage_ != LongPreviewStage::View ||
+      longPreviewAnimating_ || !longCaptureResult_) return;
+  const auto origin = LongPreviewImageOrigin();
+  const auto view = LongPreviewViewportRect();
+  const auto hover = HitSubtitleDelete(currentPoint_);
+  const float scale = LongPreviewScale();
+  const int band = bandBottom_ - bandTop_;
+  ComPtr<ID2D1SolidColorBrush> brush;
+  if (FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &brush))) return;
+  renderTarget_->PushAxisAlignedClip(view, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  for (int index = 0; index < subtitleRowCount_; ++index) {
+    const RECT rect = SubtitleDeleteRect(index);
+    if (rect.bottom <= view.top || IsRectEmpty(&rect)) continue;
+    if (rect.top >= view.bottom) break;
+    const bool hot = hover == index && (!pressedSubtitleRow_ || *pressedSubtitleRow_ == index);
+    const float x = (rect.left + rect.right) * .5f, y = (rect.top + rect.bottom) * .5f;
+    const float radius = std::clamp((rect.bottom - rect.top) * .42f, 1.f, 11.f);
+    if (hot) {
+      const float top = origin.y + (bandTop_ + index * (band + 1)) * scale;
+      const D2D1_RECT_F strip{origin.x, top, origin.x + longCaptureResult_->width * scale,
+                              top + band * scale};
+      brush->SetColor(D2D1::ColorF(1.f, .18f, .2f, .14f));
+      renderTarget_->FillRectangle(strip, brush.Get());
+      brush->SetColor(D2D1::ColorF(1.f, .32f, .34f, .95f));
+      renderTarget_->DrawRectangle(strip, brush.Get(), 1.5f);
+    }
+    const auto circle = D2D1::Ellipse({x, y}, radius, radius);
+    brush->SetColor(hot ? D2D1::ColorF(.87f, .16f, .22f, 1.f)
+                        : D2D1::ColorF(.065f, .083f, .12f, .96f));
+    renderTarget_->FillEllipse(circle, brush.Get());
+    brush->SetColor(hot ? D2D1::ColorF(1, 1, 1, 1) : D2D1::ColorF(1.f, .43f, .45f, 1.f));
+    renderTarget_->DrawEllipse(circle, brush.Get(), 1.5f);
+    const float d = radius * .41f;
+    renderTarget_->DrawLine({x - d, y - d}, {x + d, y + d}, brush.Get(), 1.8f);
+    renderTarget_->DrawLine({x - d, y + d}, {x + d, y - d}, brush.Get(), 1.8f);
+  }
+  renderTarget_->PopAxisAlignedClip();
+}
+
+void CaptureOverlay::DeleteSubtitleRow(int index, bool redo) {
+  if (!longPreview_ || !longCaptureResult_ || longPreviewStage_ != LongPreviewStage::View ||
+      index < 0 || index >= subtitleRowCount_ ||
+      (redo && (subtitleRedo_.empty() || subtitleRedo_.back() != index))) return;
+  const auto cut = SubtitleCutBounds(index);
+  if (IsRectEmpty(&cut)) return;
+  const int start = cut.top, rows = cut.bottom - cut.top;
+  auto& image = *longCaptureResult_;
+  const bool hasBase = !longMosaicBase_.empty();
+  auto& pixels = hasBase ? longMosaicBase_ : image.bgra;
+  const auto first = pixels.begin() + size_t(start) * image.stride;
+  const auto last = first + size_t(rows) * image.stride;
+  subtitleUndo_.push_back({index, start, {first, last}, longCropApplied_, document_, hasBase});
+  if (redo) subtitleRedo_.pop_back();
+  else subtitleRedo_.clear();
+  pixels.erase(first, last);
+  image.height -= rows;
+  --subtitleRowCount_;
+  document_.EraseRows(start, rows);
+  const auto collapse = [=](float y) { return y < start ? y : std::max(float(start), y - rows); };
+  longCropApplied_.top = collapse(longCropApplied_.top);
+  longCropApplied_.bottom = collapse(longCropApplied_.bottom);
+  RefreshSubtitleReview();
+}
+
+void CaptureOverlay::UndoSubtitleDelete() {
+  if (!longPreview_ || !longCaptureResult_ || subtitleUndo_.empty() ||
+      longPreviewStage_ != LongPreviewStage::View) return;
+  auto& image = *longCaptureResult_;
+  auto cut = std::move(subtitleUndo_.back());
+  subtitleUndo_.pop_back();
+  if (cut.hadMosaicBase && longMosaicBase_.empty()) longMosaicBase_ = std::move(image.bgra);
+  auto& pixels = cut.hadMosaicBase ? longMosaicBase_ : image.bgra;
+  pixels.insert(pixels.begin() + size_t(cut.start) * image.stride,
+                cut.pixels.begin(), cut.pixels.end());
+  image.height += static_cast<int>(cut.pixels.size() / image.stride);
+  ++subtitleRowCount_;
+  document_ = std::move(cut.document);
+  longCropApplied_ = cut.crop;
+  subtitleRedo_.push_back(cut.index);
+  RefreshSubtitleReview();
+}
+
+void CaptureOverlay::RefreshSubtitleReview() {
+  longCrop_ = longCropApplied_;
+  tooltipVisible_ = false;
+  selectedCommand_.reset();
+  ClampLongPreviewScroll();
+  if (longMosaicBase_.empty()) {
+    longPreviewTiles_.clear();
+    EnsureLongPreviewTiles();
+  } else {
+    RebuildLongMosaicPixels();
+  }
+  InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 // Minimap anchored to the long-review palette so it visually groups with the
@@ -6421,16 +6655,16 @@ void CaptureOverlay::LongThumbBeginDrag(POINT point) {
   // jump to any vertical slice of the long screenshot with one click instead
   // of having to wheel-scroll all the way down.
   const D2D1_RECT_F viewport = LongPreviewViewportRect();
-  const float viewportH = viewport.bottom - viewport.top;
+  const float viewportH = (viewport.bottom - viewport.top) / LongPreviewScale();
   const int imageH = longCaptureResult_->height;
   const float maxScroll = std::max(0.0f, static_cast<float>(imageH) - viewportH);
   const float row = (static_cast<float>(point.y) - thumb.top) / scale;
   const float visibleTop = std::clamp(longPreviewScroll_, 0.0f, maxScroll);
   const float visibleBottom = std::min(static_cast<float>(imageH),
                                        visibleTop + viewportH);
-  const float rowInThumb = (static_cast<float>(point.y) - thumb.top);
-  const float visibleMarkerTop = thumb.top + visibleTop * scale;
-  const float visibleMarkerBottom = thumb.top + visibleBottom * scale;
+  const float rowInThumb = static_cast<float>(point.y) - thumb.top;
+  const float visibleMarkerTop = visibleTop * scale;
+  const float visibleMarkerBottom = visibleBottom * scale;
   if (rowInThumb < visibleMarkerTop || rowInThumb > visibleMarkerBottom) {
     // Outside the visible window: jump so the clicked row sits at the
     // viewport's center (or as close to it as the scroll range allows).
@@ -6520,7 +6754,7 @@ void CaptureOverlay::DrawLongPreviewThumb() {
   renderTarget_->PopAxisAlignedClip();
 
   const D2D1_RECT_F viewport = LongPreviewViewportRect();
-  const float viewportH = viewport.bottom - viewport.top;
+  const float viewportH = (viewport.bottom - viewport.top) / LongPreviewScale();
   // The visible window on the minimap is measured in image rows, not in
   // screen pixels: the marker only makes sense relative to the source image.
   // When the image fits inside the viewport (imageH <= viewportH) the
@@ -6892,6 +7126,12 @@ void CaptureOverlay::RebuildLongMosaicPixels() {
 // Keep the hit order aligned with painting: toolbar above minimap above image.
 void CaptureOverlay::LongPreviewGestureStart(POINT point) {
   if (!longCaptureResult_ || longPreviewAnimating_) return;
+  if (const auto index = HitSubtitleDelete(point)) {
+    pressedSubtitleRow_ = index;
+    SetCapture(hwnd_);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    return;
+  }
 
   if (textEdit_) {
     // Clicking the current text moves the caret. Clicking elsewhere commits it
@@ -7193,6 +7433,11 @@ void CaptureOverlay::UpdateTooltip(POINT point) {
   tooltipText_.clear();
   if (!editing_ || drawing_ || toolbarDragging_ || propertySliderDragging_) return;
   if (longPreview_) {
+    if (const auto index = HitSubtitleDelete(point)) {
+      tooltipText_ = L"删除第 " + std::to_wstring(*index + 1) + L" 条字幕 · Ctrl+Z 撤销";
+      tooltipVisible_ = true;
+      return;
+    }
     if (Contains(ToolbarLongEntryRect(), point)) {
       tooltipText_ = L"裁剪"; tooltipVisible_ = true; return;
     }
@@ -7217,7 +7462,7 @@ void CaptureOverlay::UpdateTooltip(POINT point) {
       else if (HitLongCancel(point)) tooltipText_ = L"取消长截图（Esc）";
       else if (Contains(ToolbarRect(), point)) tooltipText_ = L"拖动工具栏";
     } else if (subtitleSelecting_) {
-      if (Contains(SubtitleStartRect(true), point)) tooltipText_ = L"点击画面中心一次并采集字幕（Enter）";
+      if (Contains(SubtitleStartRect(true), point)) tooltipText_ = L"播放并采集，结束时尝试暂停（Enter）";
       else if (Contains(SubtitleStartRect(false), point)) tooltipText_ = L"直接采集字幕，不点击视频";
       else if (Contains(ToolbarRect(), point)) tooltipText_ = L"拖动工具栏";
     } else {
@@ -7298,7 +7543,8 @@ void CaptureOverlay::UpdateTooltip(POINT point) {
 
 void CaptureOverlay::DrawTooltip() {
   if (!tooltipVisible_ || tooltipText_.empty() || drawing_ || toolbarDragging_ || propertySliderDragging_) return;
-  const RECT toolbar = ToolbarRect();
+  const auto row = HitSubtitleDelete(currentPoint_);
+  const RECT toolbar = row ? SubtitleDeleteRect(*row) : ToolbarRect();
   const int width = std::clamp(static_cast<int>(tooltipText_.size()) * 14 + 24, 76, 280);
   const int height = 28;
   int left = toolbar.left + (toolbar.right - toolbar.left - width) / 2;

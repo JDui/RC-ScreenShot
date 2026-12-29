@@ -104,6 +104,8 @@ class EditorDocument {
   const EditCommand* At(size_t index) const;
   // Rebase all commands, including redo history, when the crop origin changes.
   void Translate(float dx, float dy);
+  // Collapse a deleted subtitle strip in both visible edits and redo history.
+  void EraseRows(int top, int rows);
 
  private:
   std::vector<EditCommand> commands_;
