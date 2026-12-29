@@ -2,7 +2,7 @@
   <img src="assets/rc-screenshot-logo.svg" width="98" height="98" alt="RC-ScreenShot">
   <h1>RC-ScreenShot</h1>
   <p>Windows 原生截图工具，支持单元选取、连续标注、连拍、滚动长截图、字幕拼接和 Ultra HDR。</p>
-  <p><a href="https://github.com/JDui/RC-ScreenShot/releases/latest/download/RC-ScreenShot.exe"><strong>下载 Windows x64 便携版</strong></a> · <a href="https://github.com/JDui/RC-ScreenShot/releases/tag/v0.7.13">v0.7.13 更新记录</a></p>
+  <p><a href="https://github.com/JDui/RC-ScreenShot/releases/latest/download/RC-ScreenShot.exe"><strong>下载 Windows x64 便携版</strong></a> · <a href="https://github.com/JDui/RC-ScreenShot/releases/tag/v0.7.14">v0.7.14 更新记录</a></p>
 </div>
 
 ![在截图中用椭圆、箭头和文字标出热气球](assets/feature-editor.png)
